@@ -503,7 +503,15 @@ fn parse_session_file(
             .unwrap_or_else(|| "unknown".to_string()),
         project: transcript.project.unwrap_or_else(|| fallback_project.to_string()),
         started_at: transcript.started_at.unwrap_or_else(Utc::now),
-        model: transcript.turns.first().map(|t| t.model.clone()),
+        // Skip Claude Code's locally written `<synthetic>` messages (limit and
+        // API-error notices, always zero tokens): a session that opens with
+        // one would otherwise file all of its usage under that placeholder.
+        model: transcript
+            .turns
+            .iter()
+            .find(|t| t.model != "<synthetic>")
+            .or(transcript.turns.first())
+            .map(|t| t.model.clone()),
         input_tokens: 0,
         output_tokens: 0,
         cache_creation_tokens: 0,
@@ -990,5 +998,42 @@ mod tests {
         assert_eq!(s.model.as_deref(), Some("claude-haiku-4-5-20251001"));
         assert_eq!(s.peak_context_tokens, 400_000);
         assert_eq!(s.peak_context_model.as_deref(), Some("claude-opus-5"));
+    }
+
+    /// A session resumed after a usage limit opens with Claude Code's own
+    /// "You've hit your session limit" message, logged as `<synthetic>`.
+    #[test]
+    fn session_model_skips_leading_synthetic_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let turn = |msg: &str, model: &str, read: u64| {
+            format!(
+                r#"{{"type":"assistant","requestId":"{msg}","message":{{"id":"{msg}","model":"{model}","stop_reason":"end_turn","usage":{{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":{read}}}}}}}"#
+            )
+        };
+        write_session(
+            dir.path(),
+            "-Users-test-p",
+            "88888888-8888-8888-8888-888888888888",
+            &[turn("s", "<synthetic>", 0), turn("a", "claude-opus-5", 1_000)],
+        );
+        write_session(
+            dir.path(),
+            "-Users-test-q",
+            "77777777-7777-7777-7777-777777777777",
+            &[turn("e", "<synthetic>", 0)],
+        );
+
+        let sessions = ClaudeCodeSource::with_root(dir.path().to_path_buf())
+            .scan()
+            .unwrap();
+        let model = |id: &str| {
+            sessions
+                .iter()
+                .find(|s| s.session_id == id)
+                .and_then(|s| s.model.as_deref())
+        };
+        assert_eq!(model("88888888-8888-8888-8888-888888888888"), Some("claude-opus-5"));
+        // Nothing else to name it by: keep the placeholder rather than None.
+        assert_eq!(model("77777777-7777-7777-7777-777777777777"), Some("<synthetic>"));
     }
 }
