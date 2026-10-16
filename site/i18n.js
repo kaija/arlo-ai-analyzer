@@ -22,11 +22,13 @@
       'nav.language': '選擇語言',
       'nav.toggle': '開關選單',
 
-      'hero.badge': '已在 Mac App Store 上架 · 原始碼開放',
+      'hero.badge': 'Mac 免費使用 · 直接下載或 Mac App Store · 原始碼開放',
       'hero.title': '看清你的 AI<br/>寫程式花了多少。',
       'hero.subtitle': 'Arlo AI Analyzer 讀取你 Mac 上既有的 Claude Code 與 Codex CLI 紀錄，整理成 token、費用與 context 報表 — 依 session、依模型、依日期。資料完全不離開你的電腦。',
       'hero.ctaGithub': '在 GitHub 上查看',
       'hero.ctaStore': '前往 Mac App Store 下載',
+      'hero.ctaDmg': '下載 Mac 版 (.dmg)',
+      'hero.dmgNote': '建議使用 .dmg 安裝 — v1.0.6，通用版支援 Apple silicon 與 Intel，經 Apple 簽署與公證。它不受 App Store 沙盒限制，即時洞察、<code>/context</code> 與「在 Claude Code 中執行」都能使用，也不必另外授權資料夾存取。',
       'hero.tools': '支援讀取',
       'shot.dashboard': 'Arlo AI Analyzer 儀表板：API 等值金額、請求數、token 與活躍天數，下方是依模型堆疊的每日用量圖',
 
@@ -102,11 +104,13 @@
       'nav.language': '言語を選択',
       'nav.toggle': 'メニューを開閉',
 
-      'hero.badge': 'Mac App Store で配信中 · オープンソース',
+      'hero.badge': 'Mac 向け無料 · 直接ダウンロードまたは Mac App Store · オープンソース',
       'hero.title': 'AI コーディングの<br/>トークン、どこへ消えた？',
       'hero.subtitle': 'Arlo AI Analyzer は、Mac にすでにある Claude Code と Codex CLI のログを読み込み、トークン・コスト・コンテキストのレポートにまとめます。セッション別、モデル別、日別に。データはマシンの外に出ません。',
       'hero.ctaGithub': 'GitHub で見る',
       'hero.ctaStore': 'Mac App Store で入手',
+      'hero.ctaDmg': 'Mac 版をダウンロード (.dmg)',
+      'hero.dmgNote': 'おすすめは .dmg 版 — v1.0.6、Apple シリコンと Intel 両対応のユニバーサル版で、Apple の署名・公証済み。App Store のサンドボックス外で動くため、ライブインサイト、<code>/context</code>、「Claude Code で実行」が使え、フォルダへのアクセス許可も不要です。',
       'hero.tools': '対応ログ',
       'shot.dashboard': 'Arlo AI Analyzer のダッシュボード：API 換算額、リクエスト数、トークン、稼働日数と、モデル別に積み上げた日別使用量グラフ',
 

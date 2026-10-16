@@ -241,6 +241,18 @@ img {
   justify-content: center;
 }
 
+.hero-note {
+  max-width: 560px;
+  margin: 16px auto 0;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: var(--color-text-tertiary);
+}
+
+.hero-note code {
+  font-size: 0.95em;
+}
+
 /* ===== Features ===== */
 .features {
   padding: 100px 0;
