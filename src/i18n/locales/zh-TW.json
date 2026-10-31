@@ -107,7 +107,7 @@
     },
     "pricing": {
       "title": "定價",
-      "subtitle": "唯讀。費率對應每次請求發生時的價格，而非當前生效的費率。",
+      "subtitle": "內建 API 價格已於 2026 年 10 月 31 日核對。保留舊模型供歷史紀錄估算使用。",
       "reprice": "重新計價",
       "repricing": "重新計價中…",
       "tableLabel": "模型定價費率",
@@ -118,7 +118,7 @@
       "colCacheWrite1h": "快取寫入 1 小時",
       "colCacheRead": "快取讀取",
       "colEffective": "生效日期",
-      "footerNote": "費率為每百萬 Token（$/Mtok），依 Anthropic 公告為準。快取寫入 1 小時與快取寫入 5 分鐘費率相同。實際費用可能有所不同，請至 anthropic.com/pricing 查詢最新費率。",
+      "footerNote": "單位為每百萬文字 Token 美元，採 Standard 費率；表格顯示基本提示長度級距。Claude 快取寫入使用 5 分鐘／1 小時費率；OpenAI 兩欄均使用 30 分鐘費率（未估算 12 小時保留）。Haiku 5.5 提示超過 10 萬 Token 時，輸入／輸出為 $0.50／$2.50；Gemini Pro 亦採長提示分級計價。Gemini Argon 優惠至 2026/11/30，Gemini 3.8／3.6 Flash 至 2026/12/31。不含音訊、圖片／影片生成、工具、快取儲存、OpenAI 長上下文加價及歷史價格變動。",
       "unpricedWarning": "找不到 {{models}} 的價格。請在「資料中的模型」為它們設定價格。",
       "introductory": "導入期",
       "standard": "標準",

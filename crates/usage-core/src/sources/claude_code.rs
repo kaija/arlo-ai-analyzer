@@ -586,13 +586,9 @@ mod tests {
         assert_eq!(session.model.as_deref(), Some("claude-sonnet-5"));
 
         // cost_usd: per-request sum using correct 5m/1h split.
-        // claude-sonnet-5: input=$3/M, output=$15/M, cw5m=$3.75/M, cw1h=$6/M, cr=$0.3/M
-        // Request 1 (msg_aaa): cw5m=0, cw1h=10 → (100×3 + 50×15 + 0×3.75 + 10×6 + 5×0.3) / 1M
-        //   = (300 + 750 + 0 + 60 + 1.5) / 1M = 0.0011115
-        // Request 2 (msg_bbb): (20×3 + 30×15) / 1M = 0.00051
-        // Total = 0.0016215
-        let expected = (100.0 * 3.0 + 50.0 * 15.0 + 0.0 * 3.75 + 10.0 * 6.0 + 5.0 * 0.3
-            + 20.0 * 3.0 + 30.0 * 15.0)
+        // Sonnet 5 standard: input 2, output 10, cw1h 4, cache read 0.2 USD/Mtok.
+        let expected = (100.0 * 2.0 + 50.0 * 10.0 + 10.0 * 4.0 + 5.0 * 0.2
+            + 20.0 * 2.0 + 30.0 * 10.0)
             / 1_000_000.0;
         assert!(
             (session.cost_usd - expected).abs() < 1e-9,

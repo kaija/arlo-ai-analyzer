@@ -30,7 +30,7 @@ function groupByModel(entries: PricingEntry[]): Map<string, PricingEntry[]> {
 
 function fmtRate(perMtok: number): string {
   if (perMtok === 0) return "$0";
-  const s = perMtok.toFixed(2).replace(/\.?0+$/, "");
+  const s = perMtok.toFixed(6).replace(/\.?0+$/, "");
   return `$${s}`;
 }
 
@@ -526,10 +526,7 @@ export function PricingCard() {
 
       {/* Pricing footnote */}
       <p className="pricing-footnote">
-        {t("settings.pricing.footerNote", {
-          defaultValue:
-            "Rates are per million tokens ($/Mtok) as published by Anthropic. Cache write 1h is charged at the same rate as cache write 5m. Actual costs may vary; check anthropic.com/pricing for the latest rates.",
-        })}
+        {t("settings.pricing.footerNote")}
       </p>
     </section>
   );

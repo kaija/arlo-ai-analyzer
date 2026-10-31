@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
-import { rateFor, contextWindow, estimatedCostUsd, isModelPriced } from "./pricing";
+import { afterEach, describe, it, expect } from "vitest";
+import { PRICING_TABLE, rateFor, contextWindow, estimatedCostUsd, estimateRequestCost, isModelPriced } from "./pricing";
+import { FREE_PRICE, installCustomPrices } from "./lib/custom-pricing";
 import type { Session } from "./types";
 
 // A Codex session as the backend stores it: cost_usd is 0 because the Rust
@@ -116,5 +117,55 @@ describe("GPT-6 family", () => {
 
   it("keeps GPT-5.6 Sol on its own schedule", () => {
     expect(rateFor("gpt-5.6-sol")?.inputPerMtok).toBe(4);
+  });
+});
+
+describe("October 2026 official pricing", () => {
+  afterEach(() => installCustomPrices({}));
+
+  it.each([
+    ["gpt-6.1-sol", 2, 10, 0.1],
+    ["openai/gpt-6.1-terra", 1, 5, 0.05],
+    ["gpt-5.6-cyber", 12.5, 75, 1.25],
+    ["gpt-6-rosalind", 15, 75, 1.5],
+    ["claude-sonnet-5-5", 2, 10, 0.1],
+    ["anthropic/claude-sonnet-5.5", 2, 10, 0.1],
+    ["claude-5.5-sonnet-anthropic", 2, 10, 0.1],
+    ["claude-sonnet-5", 2, 10, 0.2],
+    ["claude-mythos-5-1", 10, 50, 0.25],
+    ["gemini-4-argon", 2, 10, 0.1],
+    ["google/gemini-3.8-flash", 0.75, 3.75, 0.075],
+    ["google.gemini-3.6-flash", 0.75, 3.75, 0.075],
+    ["gemini-3.5-flash-lite", 0.3, 2.5, 0.03],
+  ])("prices %s from its official schedule", (model, input, output, cache) => {
+    expect(rateFor(model as string)).toMatchObject({ inputPerMtok: input, outputPerMtok: output, cacheReadPerMtok: cache });
+  });
+
+  it("keeps every displayed built-in row consistent with actual lookup", () => {
+    expect(new Set(PRICING_TABLE.map(e => e.model)).size).toBe(PRICING_TABLE.length);
+    for (const { model, effectiveDate: _date, ...rate } of PRICING_TABLE) {
+      expect(rateFor(model), model).toEqual(rate);
+    }
+  });
+
+  it("applies Haiku's higher tier only above 100K, counting cached prompt tokens", () => {
+    const id = "us.anthropic.claude-haiku-5-5";
+    expect(estimateRequestCost(id, 100_000, 1_000, 0, 0, 0)).toBeCloseTo(0.0105, 10);
+    expect(estimateRequestCost(id, 100_000, 1_000, 0, 0, 1)).toBeCloseTo(0.05250005, 10);
+    expect(estimateRequestCost(id, 1, 1_000, 50_000, 50_000, 0)).toBeCloseTo(0.0837505, 10);
+    expect(contextWindow("claude-haiku-5-5")).toBe(1_000_000);
+  });
+
+  it("applies Gemini Pro prompt tiers without treating session totals as one prompt", () => {
+    expect(estimateRequestCost("google/gemini-3.1-pro-preview", 200_000, 1_000, 0, 0, 0)).toBeCloseTo(0.412, 10);
+    expect(estimateRequestCost("google/gemini-3.1-pro-preview", 200_000, 1_000, 0, 0, 1)).toBeCloseTo(0.8180004, 10);
+    expect(estimateRequestCost("gemini-2.5-pro", 200_001, 1_000, 0, 0, 0)).toBeCloseTo(0.5150025, 10);
+    expect(estimatedCostUsd({ ...codexSession, model: "claude-haiku-5-5" })).toBeCloseTo(0.81, 10);
+  });
+
+  it("never overrides a custom rate with a provider's prompt tier", () => {
+    installCustomPrices({ "claude-haiku-5-5": FREE_PRICE, "gemini-3.1-pro-preview": FREE_PRICE });
+    expect(estimateRequestCost("claude-haiku-5-5", 300_000, 1_000, 0, 0, 0)).toBe(0);
+    expect(estimateRequestCost("gemini-3.1-pro-preview", 300_000, 1_000, 0, 0, 0)).toBe(0);
   });
 });

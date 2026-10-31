@@ -18,7 +18,7 @@ export interface PricingEntry {
 }
 
 /**
- * Anthropic derives every cache rate from the input rate by a fixed
+ * Anthropic's default cache rates derive from the input rate by a fixed
  * multiplier: 5-minute write = 1.25x, 1-hour write = 2x, read = 0.1x.
  * Deriving beats transcribing five numbers per model — transcription is what
  * made the old table wrong (Opus 1h was priced at the 5m rate).
@@ -57,8 +57,8 @@ function apiEntry(
     inputPerMtok,
     outputPerMtok,
     cacheWrite5mPerMtok: cacheWritePerMtok,
-    // OpenAI documents one cache-write price rather than Anthropic's two TTL
-    // tiers, so both stored fields use that documented price.
+    // The transcript schema has no OpenAI retention field. Use the standard
+    // 30m write rate in both legacy slots; 12h retention is not estimated.
     cacheWrite1hPerMtok: cacheWritePerMtok,
     cacheReadPerMtok,
   };
@@ -72,7 +72,28 @@ function apiEntry(
 // yet used for historical lookup (see the note on rateFor below).
 // ---------------------------------------------------------------------------
 
-const OBSERVED_NON_ANTHROPIC_PRICING: PricingEntry[] = [
+const DOCUMENTED_API_PRICING: PricingEntry[] = [
+  // Standard text-token rates verified 2026-10-31. Google uses its paid tier.
+  // Sources, promotional deadlines and exclusions: notes/research/2026-10-31-model-pricing.md.
+  apiEntry("gpt-6.1-sol", "2026-10-31", 2, 10, 0.1, 2.5),
+  apiEntry("gpt-6.1-terra", "2026-10-31", 1, 5, 0.05, 1.25),
+  apiEntry("gpt-5.6-cyber", "2026-10-31", 12.5, 75, 1.25, 15.625),
+  apiEntry("gpt-6-rosalind", "2026-10-31", 15, 75, 1.5, 18.75),
+  apiEntry("gpt-rosalind-research", "2026-10-31", 5, 25, 0.5, 0),
+  apiEntry("gpt-rosalind-discovery", "2026-10-31", 5, 25, 0.5, 0),
+  // Argon introductory rates through 2026-11-30; Flash through 2026-12-31.
+  // Google cache storage is time-based and is not a per-token write charge.
+  apiEntry("gemini-4-argon", "2026-10-31", 2, 10, 0.1, 0),
+  apiEntry("gemini-3.8-flash", "2026-10-31", 0.75, 3.75, 0.075, 0),
+  apiEntry("gemini-3.6-flash", "2026-10-31", 0.75, 3.75, 0.075, 0),
+  apiEntry("gemini-3.5-flash-lite", "2026-10-31", 0.3, 2.5, 0.03, 0),
+  apiEntry("gemini-3.1-flash-lite", "2026-10-31", 0.25, 1.5, 0.025, 0),
+  apiEntry("gemini-3.1-pro-preview", "2026-10-31", 2, 12, 0.2, 0),
+  apiEntry("gemini-3.1-pro-preview-customtools", "2026-10-31", 2, 12, 0.2, 0),
+  apiEntry("gemini-3-flash-preview", "2026-10-31", 0.5, 3, 0.05, 0),
+  apiEntry("gemini-2.5-pro", "2026-10-31", 1.25, 10, 0.125, 0),
+  apiEntry("gemini-2.5-flash", "2026-10-31", 0.3, 2.5, 0.03, 0),
+  apiEntry("gemini-2.5-flash-lite", "2026-10-31", 0.1, 0.4, 0.01, 0),
   // Verified 2026-09-17 against official provider pricing. See
   // notes/research/2026-09-17-observed-model-pricing.md for sources/caveats.
   apiEntry("gpt-5.5", "2026-09-17", 5, 30, 0.5, 0),
@@ -105,6 +126,8 @@ export const PRICING_TABLE: PricingEntry[] = [
   // --- Fable / Mythos tier ---
   // Rates for Fable 5.1 and Opus 5.5 verified 2026-09-23 against Anthropic's published pricing.
   entryWithCacheRead("claude-fable-5-1", "2026-09-23", 10, 50, 0.25),
+  entryWithCacheRead("claude-mythos-5-1", "2026-10-31", 10, 50, 0.25),
+  entry("claude-mythos-5", "2026-10-31", 10, 50),
   entry("claude-fable-5", "2026-05-19", 10, 50),
   // --- Opus 5.5 ($4/$20) ---
   entryWithCacheRead("claude-opus-5-5", "2026-09-23", 4, 20, 0.2),
@@ -118,17 +141,21 @@ export const PRICING_TABLE: PricingEntry[] = [
   entry("claude-opus-4-1", "2025-08-05", 15, 75),
   entry("claude-opus-4", "2025-05-22", 15, 75),
   entry("claude-3-opus", "2024-03-04", 15, 75),
-  // --- Sonnet (every generation has shipped at $3/$15) ---
-  entry("claude-sonnet-5", "2026-05-05", 3, 15),
+  // --- Sonnet: Sonnet 5's introductory price is now its standard rate. ---
+  entryWithCacheRead("claude-sonnet-5-5", "2026-10-31", 2, 10, 0.1),
+  entry("claude-sonnet-5", "2026-10-31", 2, 10),
   entry("claude-sonnet-4-6", "2025-11-24", 3, 15),
   entry("claude-sonnet-4-5", "2025-09-29", 3, 15),
+  entry("claude-sonnet-4", "2026-10-31", 3, 15),
   entry("claude-3-7-sonnet", "2025-02-24", 3, 15),
   entry("claude-3-5-sonnet", "2024-06-20", 3, 15),
   // --- Haiku ---
+  // Base tier up to 100K prompt tokens; request estimates apply the higher tier.
+  entry("claude-haiku-5-5", "2026-10-31", 0.1, 0.5),
   entry("claude-haiku-4-5", "2025-10-15", 1, 5),
   entry("claude-3-5-haiku", "2024-11-05", 0.8, 4),
   entry("claude-3-haiku", "2024-03-07", 0.25, 1.25),
-  ...OBSERVED_NON_ANTHROPIC_PRICING,
+  ...DOCUMENTED_API_PRICING,
 ];
 
 // ---------------------------------------------------------------------------
@@ -146,16 +173,13 @@ export const PRICING_TABLE: PricingEntry[] = [
 // "rate unknown"; charging an unknown model at a guessed rate produces
 // confident wrong numbers, which is worse.
 //
-// ponytail: rates are current-only, not effective-dated. Known gap: Claude
-// Sonnet 5 bills at an introductory $2/$10 through 2026-08-31, so Sonnet 5
-// spend before that date reads ~33% high. Add date-effective lookup here and
-// in pricing.rs when the introductory windows matter.
+// Rates are a current snapshot, not effective-dated historical billing.
 // ---------------------------------------------------------------------------
 
 export type Rate = Omit<PricingEntry, "model" | "effectiveDate">;
 
 const DOCUMENTED_NON_ANTHROPIC_RATES = new Map(
-  OBSERVED_NON_ANTHROPIC_PRICING.map(({ model, effectiveDate: _effectiveDate, ...rate }) => [model, rate]),
+  DOCUMENTED_API_PRICING.map(({ model, effectiveDate: _effectiveDate, ...rate }) => [model, rate]),
 );
 
 /** Models that predate the Opus price drop and still bill at $15/$75. */
@@ -210,7 +234,7 @@ export function resolveRate(model: string | null): ResolvedRate | null {
   // tokens, never billed.
   if (m === "<synthetic>") return null;
 
-  const documentedRate = DOCUMENTED_NON_ANTHROPIC_RATES.get(m);
+  const documentedRate = DOCUMENTED_NON_ANTHROPIC_RATES.get(documentedModelId(m));
   if (documentedRate) return { rate: documentedRate, source: "documented" };
 
   const anthropic = anthropicRate(m);
@@ -219,12 +243,37 @@ export function resolveRate(model: string | null): ResolvedRate | null {
   return openRouterRate(m);
 }
 
+/** Only known first-party namespaces; never make a paid Gemma host free. */
+function documentedModelId(model: string): string {
+  return model.replace(/^openai\/(?=gpt-)|^google\/(?=gemini-)/, "");
+}
+
+function requestRate(model: string | null, promptTokens: number): Rate | null {
+  const resolved = resolveRate(model);
+  if (!resolved) return null;
+  const m = documentedModelId((model ?? "").toLowerCase().replace(/:batch$/, "").replace(/:free$/, "").replace(VENDOR_PREFIX, ""));
+  if (resolved.source === "anthropic" && /haiku-5[-.]5|5[-.]5-haiku/.test(m) && promptTokens > 100_000) {
+    return rate(0.5, 2.5);
+  }
+  if (resolved.source === "documented" && promptTokens > 200_000) {
+    if (m === "gemini-2.5-pro") {
+      return { ...resolved.rate, inputPerMtok: 2.5, outputPerMtok: 15, cacheReadPerMtok: 0.25 };
+    }
+    if (m === "gemini-3.1-pro-preview" || m === "gemini-3.1-pro-preview-customtools") {
+      return { ...resolved.rate, inputPerMtok: 4, outputPerMtok: 18, cacheReadPerMtok: 0.4 };
+    }
+  }
+  return resolved.rate;
+}
+
 function anthropicRate(m: string): Rate | null {
   // Newer generations break the 0.1x cache-read rule, so they're matched by
-  // version before their family (mirrors pricing.rs). Mythos 5.1 stays on the
-  // family rate: its cache-read price is unannounced.
-  if (m.includes("fable-5-1") || m.includes("fable-5.1")) return { ...rate(10, 50), cacheReadPerMtok: 0.25 };
+  // version before their family (mirrors pricing.rs).
+  if (/(?:fable|mythos)-5[-.]1/.test(m)) return { ...rate(10, 50), cacheReadPerMtok: 0.25 };
   if (m.includes("opus-5-5") || m.includes("opus-5.5")) return { ...rate(4, 20), cacheReadPerMtok: 0.2 };
+  if (/sonnet-5[-.]5|5[-.]5-sonnet/.test(m)) return { ...rate(2, 10), cacheReadPerMtok: 0.1 };
+  if (/haiku-5[-.]5|5[-.]5-haiku/.test(m)) return rate(0.1, 0.5);
+  if (m.includes("sonnet-5") || m.includes("claude-5-sonnet")) return rate(2, 10);
 
   if (m.includes("fable") || m.includes("mythos")) return rate(10, 50);
 
@@ -236,7 +285,7 @@ function anthropicRate(m: string): Rate | null {
   if (m.includes("haiku")) {
     if (m.includes("claude-3-haiku")) return rate(0.25, 1.25);
     if (m.includes("3-5-haiku") || m.includes("3.5-haiku")) return rate(0.8, 4);
-    return rate(1, 5); // Haiku 4.5 and later
+    return rate(1, 5); // Haiku 4.5 / unknown family fallback
   }
 
   // Must come after haiku: "claude-3-5-haiku" also contains "claude-3-5".
@@ -321,8 +370,9 @@ export function estimateRequestCost(
   cacheWrite5m: number,
   cacheWrite1h: number,
   cacheRead: number,
+  promptTokens = inputTokens + cacheWrite5m + cacheWrite1h + cacheRead,
 ): number | null {
-  const r = rateFor(model);
+  const r = requestRate(model, promptTokens);
   if (!r) return null;
   const M = 1_000_000;
   return (
@@ -356,6 +406,8 @@ const LONG_CONTEXT_MODELS = [
   "sonnet-5",
   "sonnet-4-6",
   "sonnet-4.6",
+  "haiku-5-5",
+  "haiku-5.5",
 ];
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000;
@@ -390,10 +442,10 @@ export function contextWindow(model: string | null): number {
 // came out one colour. Specific generations are matched before family.
 const MODEL_COLOR_MAP: Array<{ pattern: RegExp; series: number }> = [
   // A GPT tier keeps its colour across generations (GPT-6 Sol = GPT-5.6 Sol).
-  { pattern: /gpt-6-sol|gpt-5[.]6-sol/i,         series: 9 },
+  { pattern: /gpt-6(?:[.]1)?-sol|gpt-5[.]6-sol/i, series: 9 },
   { pattern: /gpt-6-luna|gpt-5[.]6-luna/i,       series: 11 },
+  { pattern: /gpt-6[.]1-terra|gpt-5[.]6-terra/i, series: 10 },
   { pattern: /gpt-6|astra/i,                     series: 8 },
-  { pattern: /gpt-5[.]6-terra/i,                 series: 10 },
   { pattern: /gpt-5[.]5/i,                       series: 12 },
   { pattern: /fable|mythos/i,                    series: 3 },
   { pattern: /opus-5|opus-4[-.]6|opus-4[-.]7/i,  series: 1 },
@@ -458,6 +510,9 @@ export function estimatedCostUsd(s: Session): number {
       0,
       s.cache_creation_tokens,
       s.cache_read_tokens,
+      // Aggregate session tokens are not a single prompt. Without request
+      // lengths this fallback uses the base tier, not a spurious surcharge.
+      0,
     ) ?? 0
   );
 }

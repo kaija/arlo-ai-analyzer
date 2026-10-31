@@ -13,7 +13,7 @@ pub struct Rate {
 }
 
 impl Rate {
-    /// Anthropic derives every cache rate from the input rate by a fixed
+    /// Anthropic's default cache rates derive from the input rate by a fixed
     /// multiplier: 5-minute write = 1.25x, 1-hour write = 2x, read = 0.1x.
     /// Deriving them beats transcribing five numbers per model — transcription
     /// is what made the old table wrong (opus 1h was priced at the 5m rate).
@@ -101,12 +101,41 @@ pub fn rate_for(model: &str) -> Option<Rate> {
         return None;
     }
 
+    // First-party namespaces use the same documented rates as bare IDs.
+    // Gemma remains bare-only: a third-party hosted endpoint is not free.
+    let documented_id = m
+        .strip_prefix("openai/")
+        .filter(|id| id.starts_with("gpt-"))
+        .or_else(|| {
+            m.strip_prefix("google/")
+                .filter(|id| id.starts_with("gemini-"))
+        })
+        .unwrap_or(m);
+
     // Exact IDs observed in Codex transcripts, verified against their
     // providers' official price sheets on 2026-09-17. `codex-auto-review` is
     // a rate-card alias for GPT-5.4; bare `gemma-4` is zero only for its
     // documented Gemini API Free Tier/local interpretation. See
     // notes/research/2026-09-17-observed-model-pricing.md for sources.
-    let documented = match m {
+    let documented = match documented_id {
+        // Standard text rates verified 2026-10-31; see the dated research note.
+        "gpt-6.1-sol" => Some(Rate::api(2.0, 10.0, 2.5, 0.1)),
+        "gpt-6.1-terra" => Some(Rate::api(1.0, 5.0, 1.25, 0.05)),
+        "gpt-5.6-cyber" => Some(Rate::api(12.5, 75.0, 15.625, 1.25)),
+        "gpt-6-rosalind" => Some(Rate::api(15.0, 75.0, 18.75, 1.5)),
+        "gpt-rosalind-research" | "gpt-rosalind-discovery" => Some(Rate::api(5.0, 25.0, 0.0, 0.5)),
+        // Argon promotion ends 2026-11-30; Flash promotion ends 2026-12-31.
+        // Google's time-based cache storage is not a per-token write charge.
+        "gemini-4-argon" => Some(Rate::api(2.0, 10.0, 0.0, 0.1)),
+        "gemini-3.8-flash" | "gemini-3.6-flash" => Some(Rate::api(0.75, 3.75, 0.0, 0.075)),
+        "gemini-3.5-flash-lite" | "gemini-2.5-flash" => Some(Rate::api(0.3, 2.5, 0.0, 0.03)),
+        "gemini-3.1-flash-lite" => Some(Rate::api(0.25, 1.5, 0.0, 0.025)),
+        "gemini-3.1-pro-preview" | "gemini-3.1-pro-preview-customtools" => {
+            Some(Rate::api(2.0, 12.0, 0.0, 0.2))
+        }
+        "gemini-3-flash-preview" => Some(Rate::api(0.5, 3.0, 0.0, 0.05)),
+        "gemini-2.5-pro" => Some(Rate::api(1.25, 10.0, 0.0, 0.125)),
+        "gemini-2.5-flash-lite" => Some(Rate::api(0.1, 0.4, 0.0, 0.01)),
         "gpt-5.5" => Some(Rate::api(5.0, 30.0, 0.0, 0.5)),
         "gpt-5.6-luna" => Some(Rate::api(0.2, 1.2, 0.25, 0.02)),
         "gpt-5.6-terra" => Some(Rate::api(2.0, 12.0, 2.5, 0.2)),
@@ -128,10 +157,12 @@ pub fn rate_for(model: &str) -> Option<Rate> {
     // keyword matching handles all of them.
 
     // Newer generations break the 0.1x cache-read rule, so they're matched by
-    // version before their family. Verified against Anthropic's published
-    // rates on 2026-09-23. Mythos 5.1 stays on the family rate: whether it
-    // shares Fable 5.1's cache-read price is unannounced.
-    if m.contains("fable-5-1") || m.contains("fable-5.1") {
+    // version before their family. Verified against official pricing 2026-10-31.
+    if m.contains("fable-5-1")
+        || m.contains("fable-5.1")
+        || m.contains("mythos-5-1")
+        || m.contains("mythos-5.1")
+    {
         return Some(Rate {
             cache_read: 0.25,
             ..Rate::anthropic(10.0, 50.0)
@@ -142,6 +173,22 @@ pub fn rate_for(model: &str) -> Option<Rate> {
             cache_read: 0.2,
             ..Rate::anthropic(4.0, 20.0)
         });
+    }
+
+    if ["sonnet-5-5", "sonnet-5.5", "5-5-sonnet", "5.5-sonnet"]
+        .iter()
+        .any(|id| m.contains(id))
+    {
+        return Some(Rate {
+            cache_read: 0.1,
+            ..Rate::anthropic(2.0, 10.0)
+        });
+    }
+    if is_haiku_5_5(m) {
+        return Some(Rate::anthropic(0.1, 0.5));
+    }
+    if m.contains("sonnet-5") || m.contains("claude-5-sonnet") {
+        return Some(Rate::anthropic(2.0, 10.0));
     }
 
     if m.contains("fable") || m.contains("mythos") {
@@ -162,17 +209,43 @@ pub fn rate_for(model: &str) -> Option<Rate> {
         if m.contains("3-5-haiku") || m.contains("3.5-haiku") {
             return Some(Rate::anthropic(0.8, 4.0));
         }
-        // Haiku 4.5 and later.
+        // Haiku 4.5 / unknown family fallback.
         return Some(Rate::anthropic(1.0, 5.0));
     }
 
     if m.contains("sonnet") || m.contains("claude-3-5") || m.contains("claude-3-7") {
-        // Every Sonnet from 3.5 through 5 has shipped at $3/$15. Must come
-        // after haiku: "claude-3-5-haiku" also contains "claude-3-5".
+        // Legacy Sonnet rates. Must come after haiku: "claude-3-5-haiku" also contains "claude-3-5".
         return Some(Rate::anthropic(3.0, 15.0));
     }
 
     None
+}
+
+fn is_haiku_5_5(model: &str) -> bool {
+    ["haiku-5-5", "haiku-5.5", "5-5-haiku", "5.5-haiku"]
+        .iter()
+        .any(|id| model.contains(id))
+}
+
+/// Context tiers use the complete prompt, including cache reads and writes.
+fn request_rate(model: &str, prompt_tokens: u64) -> Option<Rate> {
+    let base = rate_for(model)?;
+    let lower = model.to_lowercase();
+    let m = strip_vendor_prefix(lower.trim_end_matches(":batch").trim_end_matches(":free"));
+    let m = m.strip_prefix("google/").unwrap_or(m);
+    if is_haiku_5_5(m) && prompt_tokens > 100_000 {
+        return Some(Rate::anthropic(0.5, 2.5));
+    }
+    if prompt_tokens > 200_000 {
+        match m {
+            "gemini-2.5-pro" => return Some(Rate::api(2.5, 15.0, 0.0, 0.25)),
+            "gemini-3.1-pro-preview" | "gemini-3.1-pro-preview-customtools" => {
+                return Some(Rate::api(4.0, 18.0, 0.0, 0.4))
+            }
+            _ => {}
+        }
+    }
+    Some(base)
 }
 
 /// Estimated cost in USD for a single API request.
@@ -187,15 +260,36 @@ pub fn estimate_request_cost(
     cache_write_1h: u64,
     cache_read: u64,
 ) -> Option<f64> {
-    let rate = rate_for(model)?;
+    let prompt = input
+        .saturating_add(cache_write_5m)
+        .saturating_add(cache_write_1h)
+        .saturating_add(cache_read);
+    let rate = request_rate(model, prompt)?;
+    Some(cost_at_rate(
+        rate,
+        input,
+        output,
+        cache_write_5m,
+        cache_write_1h,
+        cache_read,
+    ))
+}
+
+fn cost_at_rate(
+    rate: Rate,
+    input: u64,
+    output: u64,
+    cache_write_5m: u64,
+    cache_write_1h: u64,
+    cache_read: u64,
+) -> f64 {
     let m = 1_000_000.0;
-    Some(
-        input as f64 / m * rate.input
-            + output as f64 / m * rate.output
-            + cache_write_5m as f64 / m * rate.cache_write_5m
-            + cache_write_1h as f64 / m * rate.cache_write_1h
-            + cache_read as f64 / m * rate.cache_read,
-    )
+
+    input as f64 / m * rate.input
+        + output as f64 / m * rate.output
+        + cache_write_5m as f64 / m * rate.cache_write_5m
+        + cache_write_1h as f64 / m * rate.cache_write_1h
+        + cache_read as f64 / m * rate.cache_read
 }
 
 /// Estimated cost in USD for a Session.
@@ -210,15 +304,19 @@ pub fn estimate_cost(session: &Session) -> f64 {
     }
     // Fallback: single-rate estimate. The 5m/1h split isn't retained at
     // session level, so all cache creation is charged at the 1h tier.
-    estimate_request_cost(
-        session.model.as_deref().unwrap_or(""),
+    // Aggregate tokens are not one prompt; use the base tier when individual
+    // request lengths are unavailable.
+    let Some(rate) = rate_for(session.model.as_deref().unwrap_or("")) else {
+        return 0.0;
+    };
+    cost_at_rate(
+        rate,
         session.input_tokens,
         session.output_tokens,
         0,
         session.cache_creation_tokens,
         session.cache_read_tokens,
     )
-    .unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -243,17 +341,17 @@ mod tests {
     #[test]
     fn cache_rates_are_derived_from_input() {
         let r = rate_for("claude-sonnet-5").unwrap();
-        assert_eq!(r.input, 3.0);
-        assert_eq!(r.cache_write_5m, 3.75);
-        assert_eq!(r.cache_write_1h, 6.0);
-        assert!((r.cache_read - 0.3).abs() < 1e-12);
+        assert_eq!(r.input, 2.0);
+        assert_eq!(r.cache_write_5m, 2.5);
+        assert_eq!(r.cache_write_1h, 4.0);
+        assert!((r.cache_read - 0.2).abs() < 1e-12);
     }
 
     #[test]
     fn families_resolve_across_id_shapes() {
         assert_eq!(rate_for("claude-fable-5").unwrap().input, 10.0);
         // Reversed vendor form seen in real transcripts.
-        assert_eq!(rate_for("claude-5-sonnet-anthropic").unwrap().input, 3.0);
+        assert_eq!(rate_for("claude-5-sonnet-anthropic").unwrap().input, 2.0);
         assert_eq!(rate_for("claude-4.5-haiku-anthropic").unwrap().input, 1.0);
         assert_eq!(rate_for("claude-haiku-4-5-20251001").unwrap().input, 1.0);
         assert_eq!(rate_for("claude-3-5-haiku").unwrap().input, 0.8);
@@ -279,13 +377,16 @@ mod tests {
         assert_eq!(auto_review.output, 15.0);
         assert_eq!(auto_review.cache_read, 0.25);
 
-        assert_eq!(rate_for("gemma-4").unwrap(), Rate {
-            input: 0.0,
-            output: 0.0,
-            cache_write_5m: 0.0,
-            cache_write_1h: 0.0,
-            cache_read: 0.0,
-        });
+        assert_eq!(
+            rate_for("gemma-4").unwrap(),
+            Rate {
+                input: 0.0,
+                output: 0.0,
+                cache_write_5m: 0.0,
+                cache_write_1h: 0.0,
+                cache_read: 0.0,
+            }
+        );
     }
 
     #[test]
@@ -351,9 +452,60 @@ mod tests {
 
     #[test]
     fn request_cost_charges_each_tier_at_its_own_rate() {
-        // sonnet-5: in 3, out 15, cw5m 3.75, cw1h 6, cr 0.3
+        // sonnet-5: in 2, out 10, cw5m 2.5, cw1h 4, cr 0.2
         let cost = estimate_request_cost("claude-sonnet-5", 1000, 1000, 1000, 1000, 1000).unwrap();
-        let expected = (3.0 + 15.0 + 3.75 + 6.0 + 0.3) / 1000.0;
+        let expected = (2.0 + 10.0 + 2.5 + 4.0 + 0.2) / 1000.0;
         assert!((cost - expected).abs() < 1e-12, "{cost} != {expected}");
+    }
+    #[test]
+    fn october_models_have_official_rates_and_namespace_aliases() {
+        for (id, input, output, read) in [
+            ("gpt-6.1-sol", 2.0, 10.0, 0.1),
+            ("openai/gpt-6.1-terra", 1.0, 5.0, 0.05),
+            ("gpt-5.6-cyber", 12.5, 75.0, 1.25),
+            ("gpt-6-rosalind", 15.0, 75.0, 1.5),
+            ("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+            ("anthropic/claude-sonnet-5.5", 2.0, 10.0, 0.1),
+            ("claude-5.5-sonnet-anthropic", 2.0, 10.0, 0.1),
+            ("claude-mythos-5-1", 10.0, 50.0, 0.25),
+            ("gemini-4-argon", 2.0, 10.0, 0.1),
+            ("google/gemini-3.8-flash", 0.75, 3.75, 0.075),
+            ("google.gemini-3.6-flash", 0.75, 3.75, 0.075),
+            ("gemini-3.5-flash-lite", 0.3, 2.5, 0.03),
+        ] {
+            let r = rate_for(id).unwrap();
+            assert_eq!(
+                (r.input, r.output, r.cache_read),
+                (input, output, read),
+                "{id}"
+            );
+        }
+        assert!(rate_for("google/gemma-4").is_none());
+    }
+
+    #[test]
+    fn request_context_tiers_include_cache_tokens_and_have_strict_boundaries() {
+        let cases = [
+            ("us.anthropic.claude-haiku-5-5", 100_000, 0, 0, 0, 0.0105),
+            (
+                "us.anthropic.claude-haiku-5-5",
+                100_000,
+                0,
+                0,
+                1,
+                0.05250005,
+            ),
+            ("claude-haiku-5.5", 1, 50_000, 50_000, 0, 0.0837505),
+            ("google/gemini-3.1-pro-preview", 200_000, 0, 0, 0, 0.412),
+            ("google/gemini-3.1-pro-preview", 200_000, 0, 0, 1, 0.8180004),
+            ("gemini-2.5-pro", 200_001, 0, 0, 0, 0.5150025),
+        ];
+        for (id, input, write5m, write1h, read, expected) in cases {
+            let actual = estimate_request_cost(id, input, 1_000, write5m, write1h, read).unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-10,
+                "{id}: {actual} != {expected}"
+            );
+        }
     }
 }
