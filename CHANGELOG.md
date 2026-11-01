@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-11-01
+
+### Changed
+
+- Refresh built-in Claude, OpenAI, and Google text-model pricing from official sources,
+  expanding the list from 28 to 50 models and documenting promotional price deadlines.
+- Apply per-request long-prompt pricing for Haiku 5.5 and Gemini Pro.
+- Clarify pricing assumptions and preserve precision for small cache rates.
+
+### Fixed
+
+- Correct Sonnet 5 and Mythos 5.1 cache-read pricing and recognize first-party model namespaces.
+- Name Claude Code sessions after the first real model instead of a synthetic placeholder.
+- Start folder selection at each tool's home and avoid misleading unreadable-sign-in notices.
+
 ## [1.0.6] - 2026-09-30
 
 ### Added
@@ -139,6 +154,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 First App Store release: token and cost reports for Claude Code and Codex CLI, read from local logs,
 with a dashboard, session details, charts, and English / 繁體中文 / 日本語 UI.
 
+[1.0.7]: https://github.com/kaija/arlo-ai-analyzer/compare/v1.0.6...appstore/1.0.7-build10
 [1.0.6]: https://github.com/kaija/arlo-ai-analyzer/compare/v1.0.5...v1.0.6
 [1.0.5]: https://github.com/kaija/arlo-ai-analyzer/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/kaija/arlo-ai-analyzer/compare/v1.0.3...v1.0.4
