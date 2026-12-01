@@ -72,15 +72,26 @@ impl UsageSource for ClaudeCodeSource {
             let Ok(entries) = fs::read_dir(&project_dir) else {
                 continue;
             };
-            let mut files: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-                .collect();
+            let mut files: Vec<PathBuf> = Vec::new();
+            let mut session_dirs: Vec<PathBuf> = Vec::new();
+            for path in entries.flatten().map(|e| e.path()) {
+                if is_jsonl(&path) {
+                    files.push(path);
+                } else if path.is_dir() {
+                    session_dirs.push(path);
+                }
+            }
             files.sort();
+            // Subagents write their own transcripts under
+            // `<session id>/subagents/agent-<id>.jsonl`; none of their requests
+            // are in the parent's file. Read after the top-level files so a
+            // request that does appear in both stays with the parent.
+            let mut subagent_files = subagent_transcripts(&session_dirs);
+            subagent_files.sort();
 
-            for path in files {
-                match parse_session_file(&path, &fallback_project, &mut seen, &mut seen_calls) {
+            let all = files.into_iter().map(|p| (p, false)).chain(subagent_files.into_iter().map(|p| (p, true)));
+            for (path, subagent) in all {
+                match parse_session_file(&path, &fallback_project, subagent, &mut seen, &mut seen_calls) {
                     Ok(Some(session)) => sessions.push(session),
                     Ok(None) => {}
                     Err(e) => eprintln!("skipping {}: {e:#}", path.display()),
@@ -89,6 +100,20 @@ impl UsageSource for ClaudeCodeSource {
         }
         Ok(sessions)
     }
+}
+
+fn is_jsonl(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+}
+
+/// `<session dir>/subagents/*.jsonl` for each of the given session folders.
+fn subagent_transcripts(session_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    session_dirs
+        .iter()
+        .filter_map(|dir| fs::read_dir(dir.join("subagents")).ok())
+        .flat_map(|entries| entries.flatten().map(|e| e.path()))
+        .filter(|p| is_jsonl(p))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -462,37 +487,53 @@ pub fn get_session_detail(root: &Path, session_id: &str) -> Result<SessionDetail
     })
 }
 
-/// Walk `root/*/` looking for `<session_id>.jsonl`.
+/// Walk `root/*/` looking for `<session_id>.jsonl`, then — for a subagent —
+/// `root/*/*/subagents/<session_id>.jsonl`.
 fn find_session_file(root: &Path, session_id: &str) -> Option<PathBuf> {
     let filename = format!("{session_id}.jsonl");
-    let Ok(entries) = fs::read_dir(root) else {
-        return None;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let candidate = entry.path().join(&filename);
-        if candidate.exists() {
-            return Some(candidate);
-        }
+    let project_dirs: Vec<PathBuf> = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.path())
+        .collect();
+    if let Some(found) = project_dirs.iter().map(|d| d.join(&filename)).find(|p| p.exists()) {
+        return Some(found);
     }
-    None
+    if !session_id.starts_with("agent-") {
+        return None;
+    }
+    project_dirs
+        .iter()
+        .filter_map(|d| fs::read_dir(d).ok())
+        .flat_map(|entries| entries.flatten().map(|e| e.path()))
+        .map(|session_dir| session_dir.join("subagents").join(&filename))
+        .find(|p| p.exists())
 }
 
 // ---------------------------------------------------------------------------
 // Session-level file parser
 // ---------------------------------------------------------------------------
 
+/// `subagent`: the transcript of a subagent its parent session started. It is
+/// a session of its own — its requests are billed apart from the parent's,
+/// often on another model — but its first prompt is the subagent's, not the
+/// fixed cost every session pays, and what it had loaded says nothing about
+/// what the user has installed now; both are left out of the Tools page.
 fn parse_session_file(
     path: &Path,
     fallback_project: &str,
+    subagent: bool,
     seen: &mut TurnKeys,
     seen_calls: &mut CallIds,
 ) -> Result<Option<Session>> {
-    let transcript = read_transcript(path, seen, seen_calls)?;
+    let mut transcript = read_transcript(path, seen, seen_calls)?;
     if transcript.turns.is_empty() {
         return Ok(None);
+    }
+    if subagent {
+        transcript.tools.baseline_tokens = None;
+        transcript.tools.listed = None;
     }
 
     let mut session = Session {
@@ -941,6 +982,46 @@ mod tests {
         // First request on the main model, not the Haiku title call.
         assert_eq!(s.tools.baseline_tokens, Some(42_000));
         assert_eq!(s.tools.listed.as_ref().unwrap().len(), 2);
+    }
+
+    /// Subagents write `<session>/subagents/agent-<id>.jsonl`, and none of
+    /// those requests are in the parent's file: skipping the folder left
+    /// their whole cost out of every total.
+    #[test]
+    fn subagent_transcripts_are_their_own_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = "cccccccc-0000-0000-0000-000000000001";
+        write_session(dir.path(), "-Users-test-p", parent, &[tool_turn("m1", "claude-opus-5", 40_000, &[])]);
+        let listing = r#"{"type":"attachment","attachment":{"type":"skill_listing","names":["tdd"],"content":"- tdd: Test first."}}"#;
+        let shared = tool_turn("m1", "claude-opus-5", 40_000, &[]);
+        write_session(
+            &dir.path().join("-Users-test-p").join(parent),
+            "subagents",
+            "agent-a1b2c3",
+            &[
+                listing.to_string(),
+                // Already billed in the parent's file: stays there.
+                shared,
+                tool_turn("s1", "claude-haiku-5-5", 8_000, &[("t1", "Grep", "{}")]),
+            ],
+        );
+        // Neither a subagent folder nor a transcript: ignored.
+        fs::create_dir_all(dir.path().join("-Users-test-p").join(parent).join("tool-results")).unwrap();
+
+        let root = dir.path().to_path_buf();
+        let sessions = ClaudeCodeSource::with_root(root.clone()).scan().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let sub = sessions.iter().find(|s| s.session_id == "agent-a1b2c3").unwrap();
+        assert_eq!(sub.message_count, 1);
+        assert_eq!(sub.model.as_deref(), Some("claude-haiku-5-5"));
+        assert!(sub.cost_usd > 0.0);
+        assert_eq!(sub.tools.calls.len(), 1, "its calls were made once, here");
+        assert_eq!(sub.tools.baseline_tokens, None);
+        assert_eq!(sub.tools.listed, None, "its listing says nothing about the user's setup");
+
+        let detail = get_session_detail(&root, "agent-a1b2c3").unwrap();
+        assert_eq!(detail.requests.len(), 2, "the detail view dedupes file-locally");
+        assert!(detail.transcript_path.unwrap().ends_with("subagents/agent-a1b2c3.jsonl"));
     }
 
     /// A resumed session replays its parent's calls; they were made once.
