@@ -1,4 +1,4 @@
-import type { Session } from "./types";
+import type { Session, TokenKind } from "./types";
 import { OPENROUTER_MODELS, getOpenRouterModel } from "./lib/openrouter-pricing";
 import { getCatalogModel, indexByBareId } from "./lib/price-catalog";
 import { getCustomPrice } from "./lib/custom-pricing";
@@ -486,33 +486,90 @@ export function totalTokens(s: Session): number {
 }
 
 /**
+ * A session's tokens split by kind. The two cache-write tiers always add up to
+ * `cache_creation_tokens`, so the kinds sum to `totalTokens(s)`: cache writes
+ * logged without a TTL tier (older transcripts) count as 1-hour writes, the
+ * tier the backend charges them at.
+ */
+export function sessionTokenKinds(s: Session): Record<TokenKind, number> {
+  const write5m = Math.min(s.cache_write_5m, s.cache_creation_tokens);
+  return {
+    input: s.input_tokens,
+    output: s.output_tokens,
+    cache_write_5m: write5m,
+    cache_write_1h: s.cache_creation_tokens - write5m,
+    cache_read: s.cache_read_tokens,
+  };
+}
+
+const TOKEN_KINDS: TokenKind[] = ["input", "output", "cache_write_5m", "cache_write_1h", "cache_read"];
+
+/** Per-Mtok rate of each token kind. */
+function kindRates(r: Rate): Record<TokenKind, number> {
+  return {
+    input: r.inputPerMtok,
+    output: r.outputPerMtok,
+    cache_write_5m: r.cacheWrite5mPerMtok,
+    cache_write_1h: r.cacheWrite1hPerMtok,
+    cache_read: r.cacheReadPerMtok,
+  };
+}
+
+/**
  * Returns the cost in USD for a session.
  *
  * Prefers `cost_usd` when it is > 0 (set by the Rust backend from per-request
  * accumulation). Falls back to a single-rate front-end estimate for sessions
  * where the backend hasn't populated the field (e.g. legacy data, non-Claude
- * sources). The fallback uses the 1-hour cache-write tier for
- * `cache_creation_tokens` to stay consistent with the backend.
+ * sources).
  */
 export function estimatedCostUsd(s: Session): number {
   if (s.cost_usd > 0) {
     return s.cost_usd;
   }
-  // Fallback for sources that don't compute per-request cost. The 5m/1h split
-  // isn't retained at session level, so all cache creation is charged at the
-  // 1h tier. Unpriced models contribute 0 — `isModelPriced` drives the
-  // "cost estimates may be inaccurate" warning so a 0 is never silent.
+  // Fallback for sources that don't compute per-request cost. Unpriced models
+  // contribute 0 — `isModelPriced` drives the "cost estimates may be
+  // inaccurate" warning so a 0 is never silent.
+  const k = sessionTokenKinds(s);
   return (
     estimateRequestCost(
       s.model,
-      s.input_tokens,
-      s.output_tokens,
-      0,
-      s.cache_creation_tokens,
-      s.cache_read_tokens,
+      k.input,
+      k.output,
+      k.cache_write_5m,
+      k.cache_write_1h,
+      k.cache_read,
       // Aggregate session tokens are not a single prompt. Without request
       // lengths this fallback uses the base tier, not a spurious surcharge.
       0,
     ) ?? 0
   );
+}
+
+/**
+ * `estimatedCostUsd(s)` split by token kind; the parts always sum to it.
+ *
+ * Each kind is weighted by its rate on the session's model, then the session's
+ * real cost is shared out in those proportions — so a backend-priced session
+ * (which may mix models) keeps its exact total. With no known rate the cost is
+ * shared by token count.
+ */
+export function sessionCostByKind(s: Session): Record<TokenKind, number> {
+  const cost = estimatedCostUsd(s);
+  const tokens = sessionTokenKinds(s);
+  const r = rateFor(s.model);
+  const rates = r ? kindRates(r) : null;
+  const weights = TOKEN_KINDS.map((k) => tokens[k] * (rates ? rates[k] : 1));
+  let sum = weights.reduce((a, b) => a + b, 0);
+  if (sum <= 0) {
+    // Priced at zero for every kind it used (or no tokens): fall back to counts.
+    weights.splice(0, weights.length, ...TOKEN_KINDS.map((k) => tokens[k]));
+    sum = weights.reduce((a, b) => a + b, 0);
+  }
+  const out = { input: 0, output: 0, cache_write_5m: 0, cache_write_1h: 0, cache_read: 0 };
+  if (sum <= 0) return out;
+  TOKEN_KINDS.forEach((k, i) => {
+    out[k] = (weights[i] / sum) * cost;
+  });
+  return out;
 }

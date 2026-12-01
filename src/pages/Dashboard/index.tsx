@@ -18,7 +18,7 @@ import {
   bucketByHour,
   localDateKey,
 } from "../../lib/aggregate";
-import { isModelPriced, modelColor } from "../../pricing";
+import { isModelPriced, modelColor, sessionTokenKinds } from "../../pricing";
 import { TOKEN_KIND_COLORS } from "../../charts/MiniStackBar";
 import { useSessionsContext } from "../../context/SessionsContext";
 import { useSettingsContext } from "../../context/SettingsContext";
@@ -225,16 +225,14 @@ export default function DashboardPage() {
 
   // --- token kind totals (from entity-filtered sessions) ---
   const kindTotals = useMemo((): Record<TokenKind, number> => {
-    return entityFilteredSessions.reduce<Record<TokenKind, number>>(
-      (acc, s) => ({
-        input: acc.input + s.input_tokens,
-        output: acc.output + s.output_tokens,
-        cache_write_5m: acc.cache_write_5m + s.cache_creation_tokens,
-        cache_write_1h: acc.cache_write_1h + 0,
-        cache_read: acc.cache_read + s.cache_read_tokens,
-      }),
-      { input: 0, output: 0, cache_write_5m: 0, cache_write_1h: 0, cache_read: 0 }
-    );
+    const acc: Record<TokenKind, number> = {
+      input: 0, output: 0, cache_write_5m: 0, cache_write_1h: 0, cache_read: 0,
+    };
+    for (const s of entityFilteredSessions) {
+      const kinds = sessionTokenKinds(s);
+      for (const k of ALL_TOKEN_KINDS) acc[k] += kinds[k];
+    }
+    return acc;
   }, [entityFilteredSessions]);
 
   // --- day buckets (for drill-down metadata) ---
@@ -281,32 +279,20 @@ export default function DashboardPage() {
       let total: number;
 
       if (measure === "cost") {
-        // Recompute cost per dim from sessions in the bucket
-        // Because buckets only have token breakdowns, approximate cost from tokens
-        // using the byModel/byProject breakdowns where available
+        // Each segment is the real cost of its sessions (the same figure the
+        // breakdown tables show), not the bucket's cost shared by token count.
         total = b.cost;
         if (stackBy === "model") {
-          values = {};
-          for (const [model, tokens] of Object.entries(b.byModel)) {
-            // Approximate cost: (tokens / totalTokens) * totalCost
-            values[model] =
-              b.tokens > 0 ? (tokens / b.tokens) * b.cost : 0;
-          }
+          values = { ...b.costByModel };
         } else if (stackBy === "project") {
-          values = {};
-          for (const [project, tokens] of Object.entries(b.byProject)) {
-            values[project] =
-              b.tokens > 0 ? (tokens / b.tokens) * b.cost : 0;
-          }
+          values = { ...b.costByProject };
         } else if (stackBy === "tokenkind") {
-          // Token kind cost breakdown: not directly in bucket, use ratio
           values = {};
-          const kindTokens: Record<TokenKind, number> = b.byTokenKind;
+          total = 0;
           for (const k of ALL_TOKEN_KINDS) {
             if (!kindOn[k]) continue;
-            values[k] = b.tokens > 0
-              ? ((kindTokens[k] ?? 0) / b.tokens) * b.cost
-              : 0;
+            values[k] = b.costByTokenKind[k] ?? 0;
+            total += values[k];
           }
         } else {
           values = { default: total };

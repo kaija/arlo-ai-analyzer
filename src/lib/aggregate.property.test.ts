@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
-import { sumSessions, activeDays, bucketByDay, bucketByWeek, bucketByHour, localDateKey } from "./aggregate";
-import { totalTokens, estimatedCostUsd } from "../pricing";
+import { sumSessions, activeDays, bucketByDay, bucketByWeek, bucketByHour, localDateKey, breakdownByModel, breakdownByProject } from "./aggregate";
+import { totalTokens, estimatedCostUsd, sessionCostByKind, sessionTokenKinds } from "../pricing";
 import type { Session, ToolKind } from "../types";
 
 // ---------------------------------------------------------------------------
@@ -293,5 +293,127 @@ describe("token-kind bucketing keeps the 5m and 1h cache tiers apart", () => {
     const writes =
       bucket.byTokenKind.cache_write_5m + bucket.byTokenKind.cache_write_1h;
     expect(writes).toBe(session.cache_creation_tokens);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Regression: the cost chart used to split a bucket's cost across models by
+// token share, so a pricey model with few tokens (Mythos next to Opus) showed
+// a fraction of what the "By model" table charged it.
+// ---------------------------------------------------------------------------
+
+describe("cost splits in chart buckets match the breakdown tables", () => {
+  const sum = (r: Record<string, number>) => Object.values(r).reduce((a, b) => a + b, 0);
+  const close = (a: number, b: number) => Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(a), Math.abs(b));
+  const wideRange = { start: "2023-01-01", end: "2025-06-30" };
+
+  it("each split sums to the bucket's cost", () => {
+    fc.assert(
+      fc.property(fc.array(sessionArb, { minLength: 0, maxLength: 40 }), (sessions) => {
+        return bucketByWeek(sessions, wideRange).every(
+          (b) =>
+            close(sum(b.costByModel), b.cost) &&
+            close(sum(b.costByProject), b.cost) &&
+            close(sum(b.costByTokenKind), b.cost),
+        );
+      }),
+      { numRuns: 100 },
+    );
+  });
+
+  it("a model's cost summed over the buckets equals its table row", () => {
+    fc.assert(
+      fc.property(fc.array(sessionArb, { minLength: 1, maxLength: 40 }), (sessions) => {
+        const buckets = bucketByWeek(sessions, wideRange);
+        const models = breakdownByModel(sessions).every((row) =>
+          close(buckets.reduce((acc, b) => acc + (b.costByModel[row.name] ?? 0), 0), row.cost),
+        );
+        const projects = breakdownByProject(sessions).every((row) =>
+          close(buckets.reduce((acc, b) => acc + (b.costByProject[row.name] ?? 0), 0), row.cost),
+        );
+        return models && projects;
+      }),
+      { numRuns: 100 },
+    );
+  });
+
+  it("gives a pricey low-token model its own cost, not its token share", () => {
+    const base: Session = {
+      tool: "claude_code",
+      session_id: "a",
+      project: "/p",
+      started_at: "2026-11-19T10:00:00.000Z",
+      model: "claude-opus-5-5",
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_creation_tokens: 0,
+      cache_write_5m: 0,
+      cache_write_1h: 0,
+      cache_read_tokens: 9_000_000,
+      peak_context_tokens: 0,
+      peak_context_model: null,
+      compaction_count: 0,
+      message_count: 10,
+      cost_usd: 100,
+    };
+    const mythos: Session = {
+      ...base,
+      session_id: "b",
+      model: "claude-mythos-5-2",
+      cache_read_tokens: 1_000_000,
+      cost_usd: 50,
+    };
+    const [bucket] = bucketByDay([base, mythos], { start: "2026-11-19", end: "2026-11-19" });
+    expect(bucket.cost).toBeCloseTo(150, 10);
+    expect(bucket.costByModel["claude-mythos-5-2"]).toBeCloseTo(50, 10);
+    expect(bucket.costByModel["claude-opus-5-5"]).toBeCloseTo(100, 10);
+  });
+});
+
+describe("session token kinds and their costs", () => {
+  it("token kinds sum to totalTokens, whatever the logged tier split", () => {
+    fc.assert(
+      fc.property(sessionArb, (s) => {
+        const k = sessionTokenKinds(s);
+        return Object.values(k).every((v) => v >= 0)
+          && Object.values(k).reduce((a, b) => a + b, 0) === totalTokens(s);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it("per-kind costs sum to the session's cost", () => {
+    fc.assert(
+      fc.property(sessionArb, (s) => {
+        const total = Object.values(sessionCostByKind(s)).reduce((a, b) => a + b, 0);
+        return Math.abs(total - estimatedCostUsd(s)) <= 1e-9 * Math.max(1, total);
+      }),
+      { numRuns: 200 },
+    );
+  });
+
+  it("weights kinds by their rate, so cache reads don't take most of the cost", () => {
+    const s: Session = {
+      tool: "claude_code",
+      session_id: "k",
+      project: "/p",
+      started_at: "2026-11-19T10:00:00.000Z",
+      model: "claude-sonnet-4-5",
+      input_tokens: 0,
+      output_tokens: 1_000_000,
+      cache_creation_tokens: 0,
+      cache_write_5m: 0,
+      cache_write_1h: 0,
+      cache_read_tokens: 9_000_000,
+      peak_context_tokens: 0,
+      peak_context_model: null,
+      compaction_count: 0,
+      message_count: 1,
+      cost_usd: 0,
+    };
+    // sonnet 4.5: output $15/Mtok, cache read $0.30/Mtok → $15 vs $2.70
+    const c = sessionCostByKind(s);
+    expect(c.output).toBeCloseTo(15, 6);
+    expect(c.cache_read).toBeCloseTo(2.7, 6);
   });
 });

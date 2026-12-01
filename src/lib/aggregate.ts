@@ -1,5 +1,5 @@
 import type { Session, DateRange, DayBucket, WeekBucket, HourBucket, BreakdownRow, TokenKind } from "../types";
-import { estimatedCostUsd, totalTokens } from "../pricing";
+import { estimatedCostUsd, sessionCostByKind, sessionTokenKinds, totalTokens } from "../pricing";
 
 // ---------------------------------------------------------------------------
 // Core totals
@@ -87,20 +87,58 @@ export function activeDays(sessions: Session[]): number {
 }
 
 // ---------------------------------------------------------------------------
-// Bucket helpers — shared per-session token kind breakdown
+// Bucket helpers — one summary shared by the day, week and hour buckets
 // ---------------------------------------------------------------------------
 
-function tokenKindBreakdown(sessions: Session[]): Record<TokenKind, number> {
-  return sessions.reduce<Record<TokenKind, number>>(
-    (acc, s) => ({
-      input: acc.input + s.input_tokens,
-      output: acc.output + s.output_tokens,
-      cache_write_5m: acc.cache_write_5m + s.cache_write_5m,
-      cache_write_1h: acc.cache_write_1h + s.cache_write_1h,
-      cache_read: acc.cache_read + s.cache_read_tokens,
-    }),
-    { input: 0, output: 0, cache_write_5m: 0, cache_write_1h: 0, cache_read: 0 },
-  );
+type BucketSummary = Omit<DayBucket, "date" | "label">;
+
+function emptyKinds(): Record<TokenKind, number> {
+  return { input: 0, output: 0, cache_write_5m: 0, cache_write_1h: 0, cache_read: 0 };
+}
+
+/**
+ * Totals for one chart bucket. Every split (by model, project, token kind) is
+ * keyed exactly like the breakdown tables and sums each session's own cost, so
+ * a stacked segment always matches what the tables show for the same sessions.
+ * Splitting the bucket's cost by token share instead under-reports expensive
+ * models and over-reports cheap ones.
+ */
+function summarizeBucket(list: Session[]): BucketSummary {
+  const totals = sumSessions(list);
+  const byModel: Record<string, number> = {};
+  const byProject: Record<string, number> = {};
+  const costByModel: Record<string, number> = {};
+  const costByProject: Record<string, number> = {};
+  const byTokenKind = emptyKinds();
+  const costByTokenKind = emptyKinds();
+  for (const s of list) {
+    const model = s.model ?? "unknown";
+    const tokens = totalTokens(s);
+    const cost = estimatedCostUsd(s);
+    byModel[model] = (byModel[model] ?? 0) + tokens;
+    byProject[s.project] = (byProject[s.project] ?? 0) + tokens;
+    costByModel[model] = (costByModel[model] ?? 0) + cost;
+    costByProject[s.project] = (costByProject[s.project] ?? 0) + cost;
+    const kinds = sessionTokenKinds(s);
+    const kindCosts = sessionCostByKind(s);
+    for (const k of Object.keys(byTokenKind) as TokenKind[]) {
+      byTokenKind[k] += kinds[k];
+      costByTokenKind[k] += kindCosts[k];
+    }
+  }
+  return {
+    tokens: totals.tokens,
+    requests: totals.messages,
+    cost: totals.costUsd,
+    byModel,
+    byTokenKind,
+    byProject,
+    // skill not yet available from backend — TODO: needs backend
+    bySkill: {},
+    costByModel,
+    costByTokenKind,
+    costByProject,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -124,36 +162,14 @@ export function bucketByDay(sessions: Session[], range: DateRange): DayBucket[] 
     cursor.setDate(cursor.getDate() + 1);
   }
 
-  return days.map((date) => {
-    const list = grouped[date] ?? [];
-    const totals = sumSessions(list);
-    const byModel: Record<string, number> = {};
-    for (const s of list) {
-      const model = s.model ?? "unknown";
-      byModel[model] = (byModel[model] ?? 0) + totalTokens(s);
-    }
-    const byProject: Record<string, number> = {};
-    for (const s of list) {
-      byProject[s.project] = (byProject[s.project] ?? 0) + totalTokens(s);
-    }
-    // skill not yet available from backend — TODO: needs backend
-    const bySkill: Record<string, number> = {};
-
-    return {
-      date,
-      label: new Date(date + "T00:00:00").toLocaleDateString("en-US", {
-        month: "short",
-        day: "numeric",
-      }),
-      tokens: totals.tokens,
-      requests: totals.messages,
-      cost: totals.costUsd,
-      byModel,
-      byTokenKind: tokenKindBreakdown(list),
-      byProject,
-      bySkill,
-    };
-  });
+  return days.map((date) => ({
+    date,
+    label: new Date(date + "T00:00:00").toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+    }),
+    ...summarizeBucket(grouped[date] ?? []),
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -189,32 +205,11 @@ export function bucketByWeek(sessions: Session[], range: DateRange): WeekBucket[
   // Collect distinct weeks in chronological order
   const weeks = Object.keys(grouped).sort();
 
-  return weeks.map((isoWeek) => {
-    const list = grouped[isoWeek];
-    const totals = sumSessions(list);
-    const byModel: Record<string, number> = {};
-    for (const s of list) {
-      const model = s.model ?? "unknown";
-      byModel[model] = (byModel[model] ?? 0) + totalTokens(s);
-    }
-    const byProject: Record<string, number> = {};
-    for (const s of list) {
-      byProject[s.project] = (byProject[s.project] ?? 0) + totalTokens(s);
-    }
-    const bySkill: Record<string, number> = {};
-
-    return {
-      isoWeek,
-      label: isoWeek, // e.g. "2024-W12"
-      tokens: totals.tokens,
-      requests: totals.messages,
-      cost: totals.costUsd,
-      byModel,
-      byTokenKind: tokenKindBreakdown(list),
-      byProject,
-      bySkill,
-    };
-  });
+  return weeks.map((isoWeek) => ({
+    isoWeek,
+    label: isoWeek, // e.g. "2024-W12"
+    ...summarizeBucket(grouped[isoWeek]),
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -233,31 +228,12 @@ export function bucketByHour(sessions: Session[], dayDate: string): HourBucket[]
 
   return Array.from({ length: 24 }, (_, hour) => {
     const key = String(hour).padStart(2, "0");
-    const list = grouped[key] ?? [];
-    const totals = sumSessions(list);
-    const byModel: Record<string, number> = {};
-    for (const s of list) {
-      const model = s.model ?? "unknown";
-      byModel[model] = (byModel[model] ?? 0) + totalTokens(s);
-    }
-    const byProject: Record<string, number> = {};
-    for (const s of list) {
-      byProject[s.project] = (byProject[s.project] ?? 0) + totalTokens(s);
-    }
-    const bySkill: Record<string, number> = {};
-
     const suffix = hour < 12 ? "am" : "pm";
     const displayHour = hour === 0 ? 12 : hour > 12 ? hour - 12 : hour;
     return {
       hour,
       label: `${displayHour}${suffix}`,
-      tokens: totals.tokens,
-      requests: totals.messages,
-      cost: totals.costUsd,
-      byModel,
-      byTokenKind: tokenKindBreakdown(list),
-      byProject,
-      bySkill,
+      ...summarizeBucket(grouped[key] ?? []),
     };
   });
 }
