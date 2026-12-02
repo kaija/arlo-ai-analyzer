@@ -160,7 +160,8 @@ describe("October 2026 official pricing", () => {
     expect(estimateRequestCost("google/gemini-3.1-pro-preview", 200_000, 1_000, 0, 0, 0)).toBeCloseTo(0.412, 10);
     expect(estimateRequestCost("google/gemini-3.1-pro-preview", 200_000, 1_000, 0, 0, 1)).toBeCloseTo(0.8180004, 10);
     expect(estimateRequestCost("gemini-2.5-pro", 200_001, 1_000, 0, 0, 0)).toBeCloseTo(0.5150025, 10);
-    expect(estimatedCostUsd({ ...codexSession, model: "claude-haiku-5-5" })).toBeCloseTo(0.81, 10);
+    // 1M each: input 0.10 + output 0.50 + 5m write 0.125 (logged tier, not 1h) + read 0.01
+    expect(estimatedCostUsd({ ...codexSession, model: "claude-haiku-5-5" })).toBeCloseTo(0.735, 10);
   });
 
   it("never overrides a custom rate with a provider's prompt tier", () => {

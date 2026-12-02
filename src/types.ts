@@ -207,6 +207,10 @@ export interface DayBucket {
   byTokenKind: Record<TokenKind, number>;
   byProject: Record<string, number>;
   bySkill: Record<string, number>;
+  /** Real cost per model / project / token kind; each sums to `cost`. */
+  costByModel: Record<string, number>;
+  costByTokenKind: Record<TokenKind, number>;
+  costByProject: Record<string, number>;
 }
 
 export interface WeekBucket {
@@ -219,6 +223,10 @@ export interface WeekBucket {
   byTokenKind: Record<TokenKind, number>;
   byProject: Record<string, number>;
   bySkill: Record<string, number>;
+  /** Real cost per model / project / token kind; each sums to `cost`. */
+  costByModel: Record<string, number>;
+  costByTokenKind: Record<TokenKind, number>;
+  costByProject: Record<string, number>;
 }
 
 export interface HourBucket {
@@ -231,6 +239,10 @@ export interface HourBucket {
   byTokenKind: Record<TokenKind, number>;
   byProject: Record<string, number>;
   bySkill: Record<string, number>;
+  /** Real cost per model / project / token kind; each sums to `cost`. */
+  costByModel: Record<string, number>;
+  costByTokenKind: Record<TokenKind, number>;
+  costByProject: Record<string, number>;
 }
 
 // --- Insights types ---

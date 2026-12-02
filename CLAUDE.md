@@ -195,6 +195,10 @@ These are load-bearing; they were derived from real transcripts and the tests pi
 - Resumed/forked sessions replay history into a new file. `scan()` dedupes **across** files (shared
   `seen` set, sorted walk for stability); `get_session_detail` dedupes **file-locally**, so a
   session's displayed request count can exceed its billed count. That asymmetry is intentional.
+- Subagents write `<project>/<session id>/subagents/agent-<id>.jsonl`, with requests that are in no
+  other file. Each is its own session (id `agent-<id>`, its own model and day), scanned after the
+  project's top-level files; it reports no `baseline_tokens` or listing, so the Tools page's
+  "current" setup still comes from main sessions. `find_session_file` looks there for `agent-` ids.
 - `peak_context_tokens` (max single prompt), not a sum, is the context-occupancy number. Judge it
   against `peak_context_model`'s window — `Session.model` is the first turn, often a throwaway Haiku
   title call with a different window.
