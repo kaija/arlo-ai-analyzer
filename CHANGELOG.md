@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Refresh the bundled OpenRouter price snapshot (452 → 456 models, fetched 2026-12-02).
+- Gemini 4 Argon moves to its standard $4 / $20 / $0.20 rate now that its introductory
+  pricing ended on 2026-11-30.
+
+### Fixed
+
+- Price Claude Fable 5.2 and Mythos 5.2 at $8 / $40 with $0.20 cache reads instead of the
+  generic Fable $10 / $50 rate.
+
 ## [1.0.7] - 2026-11-01
 
 ### Changed

@@ -81,9 +81,10 @@ const DOCUMENTED_API_PRICING: PricingEntry[] = [
   apiEntry("gpt-6-rosalind", "2026-10-31", 15, 75, 1.5, 18.75),
   apiEntry("gpt-rosalind-research", "2026-10-31", 5, 25, 0.5, 0),
   apiEntry("gpt-rosalind-discovery", "2026-10-31", 5, 25, 0.5, 0),
-  // Argon introductory rates through 2026-11-30; Flash through 2026-12-31.
+  // Argon's introductory rate ended 2026-11-30; standard rate from 2026-12-01
+  // (verified 2026-12-02). Flash promotional rates run through 2026-12-31.
   // Google cache storage is time-based and is not a per-token write charge.
-  apiEntry("gemini-4-argon", "2026-10-31", 2, 10, 0.1, 0),
+  apiEntry("gemini-4-argon", "2026-12-01", 4, 20, 0.2, 0),
   apiEntry("gemini-3.8-flash", "2026-10-31", 0.75, 3.75, 0.075, 0),
   apiEntry("gemini-3.6-flash", "2026-10-31", 0.75, 3.75, 0.075, 0),
   apiEntry("gemini-3.5-flash-lite", "2026-10-31", 0.3, 2.5, 0.03, 0),
@@ -124,6 +125,9 @@ function entryWithCacheRead(
 
 export const PRICING_TABLE: PricingEntry[] = [
   // --- Fable / Mythos tier ---
+  // Fable 5.2 and Mythos 5.2 ($8/$40, $0.20 cache read) verified 2026-12-02.
+  entryWithCacheRead("claude-fable-5-2", "2026-12-02", 8, 40, 0.2),
+  entryWithCacheRead("claude-mythos-5-2", "2026-12-02", 8, 40, 0.2),
   // Rates for Fable 5.1 and Opus 5.5 verified 2026-09-23 against Anthropic's published pricing.
   entryWithCacheRead("claude-fable-5-1", "2026-09-23", 10, 50, 0.25),
   entryWithCacheRead("claude-mythos-5-1", "2026-10-31", 10, 50, 0.25),
@@ -269,6 +273,7 @@ function requestRate(model: string | null, promptTokens: number): Rate | null {
 function anthropicRate(m: string): Rate | null {
   // Newer generations break the 0.1x cache-read rule, so they're matched by
   // version before their family (mirrors pricing.rs).
+  if (/(?:fable|mythos)-5[-.]2/.test(m)) return { ...rate(8, 40), cacheReadPerMtok: 0.2 };
   if (/(?:fable|mythos)-5[-.]1/.test(m)) return { ...rate(10, 50), cacheReadPerMtok: 0.25 };
   if (m.includes("opus-5-5") || m.includes("opus-5.5")) return { ...rate(4, 20), cacheReadPerMtok: 0.2 };
   if (/sonnet-5[-.]5|5[-.]5-sonnet/.test(m)) return { ...rate(2, 10), cacheReadPerMtok: 0.1 };

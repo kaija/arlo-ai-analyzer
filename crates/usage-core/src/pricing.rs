@@ -124,9 +124,10 @@ pub fn rate_for(model: &str) -> Option<Rate> {
         "gpt-5.6-cyber" => Some(Rate::api(12.5, 75.0, 15.625, 1.25)),
         "gpt-6-rosalind" => Some(Rate::api(15.0, 75.0, 18.75, 1.5)),
         "gpt-rosalind-research" | "gpt-rosalind-discovery" => Some(Rate::api(5.0, 25.0, 0.0, 0.5)),
-        // Argon promotion ends 2026-11-30; Flash promotion ends 2026-12-31.
+        // Argon's introductory rate ended 2026-11-30 (standard rate from
+        // 2026-12-01, verified 2026-12-02); Flash promotion ends 2026-12-31.
         // Google's time-based cache storage is not a per-token write charge.
-        "gemini-4-argon" => Some(Rate::api(2.0, 10.0, 0.0, 0.1)),
+        "gemini-4-argon" => Some(Rate::api(4.0, 20.0, 0.0, 0.2)),
         "gemini-3.8-flash" | "gemini-3.6-flash" => Some(Rate::api(0.75, 3.75, 0.0, 0.075)),
         "gemini-3.5-flash-lite" | "gemini-2.5-flash" => Some(Rate::api(0.3, 2.5, 0.0, 0.03)),
         "gemini-3.1-flash-lite" => Some(Rate::api(0.25, 1.5, 0.0, 0.025)),
@@ -157,7 +158,18 @@ pub fn rate_for(model: &str) -> Option<Rate> {
     // keyword matching handles all of them.
 
     // Newer generations break the 0.1x cache-read rule, so they're matched by
-    // version before their family. Verified against official pricing 2026-10-31.
+    // version before their family. Verified against official pricing 2026-10-31
+    // (Fable / Mythos 5.2: 2026-12-02).
+    if m.contains("fable-5-2")
+        || m.contains("fable-5.2")
+        || m.contains("mythos-5-2")
+        || m.contains("mythos-5.2")
+    {
+        return Some(Rate {
+            cache_read: 0.2,
+            ..Rate::anthropic(8.0, 40.0)
+        });
+    }
     if m.contains("fable-5-1")
         || m.contains("fable-5.1")
         || m.contains("mythos-5-1")
@@ -408,6 +420,17 @@ mod tests {
                 "{id}"
             );
         }
+        for id in [
+            "claude-fable-5-2",
+            "claude-fable-5.2",
+            "anthropic/claude-fable-5.2",
+            "claude-mythos-5-2",
+            "anthropic/claude-mythos-5.2",
+        ] {
+            let r = rate_for(id).unwrap();
+            assert_eq!((r.input, r.output, r.cache_read), (8.0, 40.0, 0.2), "{id}");
+            assert_eq!((r.cache_write_5m, r.cache_write_1h), (10.0, 16.0), "{id}");
+        }
         // The previous generation is unchanged.
         assert_eq!(rate_for("claude-opus-5").unwrap().cache_read, 0.5);
         assert_eq!(rate_for("claude-fable-5").unwrap().cache_read, 1.0);
@@ -468,7 +491,7 @@ mod tests {
             ("anthropic/claude-sonnet-5.5", 2.0, 10.0, 0.1),
             ("claude-5.5-sonnet-anthropic", 2.0, 10.0, 0.1),
             ("claude-mythos-5-1", 10.0, 50.0, 0.25),
-            ("gemini-4-argon", 2.0, 10.0, 0.1),
+            ("gemini-4-argon", 4.0, 20.0, 0.2),
             ("google/gemini-3.8-flash", 0.75, 3.75, 0.075),
             ("google.gemini-3.6-flash", 0.75, 3.75, 0.075),
             ("gemini-3.5-flash-lite", 0.3, 2.5, 0.03),

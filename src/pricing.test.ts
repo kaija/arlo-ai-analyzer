@@ -97,6 +97,24 @@ describe("newest Claude generations", () => {
     expect(rateFor("claude-opus-5")?.cacheReadPerMtok).toBe(0.5);
   });
 
+  it("prices Fable / Mythos 5.2 at $8/$40 with $0.20 cache reads, not the generic Fable rate", () => {
+    for (const id of [
+      "claude-fable-5-2",
+      "claude-fable-5.2",
+      "anthropic/claude-fable-5.2",
+      "claude-mythos-5-2",
+      "anthropic/claude-mythos-5.2",
+    ]) {
+      expect(rateFor(id), id).toEqual({
+        inputPerMtok: 8,
+        outputPerMtok: 40,
+        cacheWrite5mPerMtok: 10,
+        cacheWrite1hPerMtok: 16,
+        cacheReadPerMtok: 0.2,
+      });
+    }
+  });
+
   it("gives both a 1M context window", () => {
     expect(contextWindow("claude-opus-5-5")).toBe(1_000_000);
     expect(contextWindow("claude-fable-5-1")).toBe(1_000_000);
@@ -133,7 +151,7 @@ describe("October 2026 official pricing", () => {
     ["claude-5.5-sonnet-anthropic", 2, 10, 0.1],
     ["claude-sonnet-5", 2, 10, 0.2],
     ["claude-mythos-5-1", 10, 50, 0.25],
-    ["gemini-4-argon", 2, 10, 0.1],
+    ["gemini-4-argon", 4, 20, 0.2],
     ["google/gemini-3.8-flash", 0.75, 3.75, 0.075],
     ["google.gemini-3.6-flash", 0.75, 3.75, 0.075],
     ["gemini-3.5-flash-lite", 0.3, 2.5, 0.03],

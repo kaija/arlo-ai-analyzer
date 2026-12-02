@@ -118,7 +118,7 @@
       "colCacheWrite1h": "Cache write 1h",
       "colCacheRead": "Cache read",
       "colEffective": "Effective",
-      "footerNote": "USD per million text tokens at Standard rates; the table shows the base prompt-length tier. Claude writes use 5m / 1h rates; OpenAI uses the 30m write rate in both columns (12h retention is not estimated). Haiku 5.5 prompts over 100K tokens cost $0.50 input / $2.50 output; Gemini Pro also has a long-prompt tier. Gemini Argon promotional rates end Nov 30, 2026; Gemini 3.8 / 3.6 Flash rates end Dec 31, 2026. Audio, image/video generation, tools, cache storage, OpenAI long-context surcharges and historical price changes are not included.",
+      "footerNote": "USD per million text tokens at Standard rates; the table shows the base prompt-length tier. Claude writes use 5m / 1h rates; OpenAI uses the 30m write rate in both columns (12h retention is not estimated). Haiku 5.5 prompts over 100K tokens cost $0.50 input / $2.50 output; Gemini Pro also has a long-prompt tier. Gemini 3.8 / 3.6 Flash promotional rates end Dec 31, 2026. Audio, image/video generation, tools, cache storage, OpenAI long-context surcharges and historical price changes are not included.",
       "unpricedWarning": "Pricing not found for {{models}}. Set a price for them under Models in your data.",
       "introductory": "Introductory",
       "standard": "Standard",
