@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-02
+
 ### Changed
 
 - Refresh the bundled OpenRouter price snapshot (452 → 456 models, fetched 2026-12-02).
@@ -16,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Price Claude Fable 5.2 and Mythos 5.2 at $8 / $40 with $0.20 cache reads instead of the
   generic Fable $10 / $50 rate.
+- Show each model's real cost in the usage chart instead of its token share.
+- Count Claude Code subagent transcripts as sessions.
 
 ## [1.0.7] - 2026-11-01
 
