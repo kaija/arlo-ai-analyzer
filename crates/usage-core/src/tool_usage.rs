@@ -100,7 +100,7 @@ pub fn split_mcp(name: &str) -> Option<(&str, &str)> {
 }
 
 /// Accumulates one transcript's tool activity and listings.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Collector {
     calls: Vec<CallCount>,
     index: HashMap<(CapabilityKind, String, Option<String>), usize>,

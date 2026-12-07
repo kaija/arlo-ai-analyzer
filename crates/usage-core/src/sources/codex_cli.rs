@@ -1,6 +1,7 @@
 use crate::model::{Session, SessionDetail, SessionRequest, StopReason, ToolKind};
 use crate::pricing::estimate_request_cost;
 use crate::source::UsageSource;
+use crate::sources::file_cache::{FileCache, LineFold};
 use crate::tool_usage::{self, CapabilityKind, Collector, SessionTools};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -39,33 +40,43 @@ impl UsageSource for CodexCliSource {
     }
 
     fn scan(&self) -> Result<Vec<Session>> {
-        let mut sessions = Vec::new();
-        if !self.root.is_dir() {
-            return Ok(sessions);
-        }
-
-        // Shared across every file, for the same reason Claude Code needs one:
-        // a spawned subagent replays its parent's `token_count` events into its
-        // own rollout with rewritten timestamps but identical payloads (24 of
-        // 712 requests in a real ~/.codex/sessions tree). Files are walked in
-        // path order, which is chronological given the YYYY/MM/DD layout and
-        // the timestamp in each filename, so the original always wins.
-        let mut seen = UsageKeys::default();
-        // The replayed prefix repeats the parent's tool calls with their ids.
-        let mut seen_calls = CallIds::default();
-
-        let mut files = Vec::new();
-        collect_jsonl(&self.root, &mut files);
-        // A bad file is skipped, not fatal — see the Claude Code scan.
-        for path in files {
-            match parse_session_file(&path, &mut seen, &mut seen_calls) {
-                Ok(Some(session)) => sessions.push(session),
-                Ok(None) => {}
-                Err(e) => eprintln!("skipping {}: {e:#}", path.display()),
-            }
-        }
-        Ok(sessions)
+        Ok(scan_cached(&self.root, &mut FileCache::default()))
     }
+}
+
+/// [`UsageSource::scan`], re-reading only the rollouts that changed since the
+/// last call with the same `cache`.
+pub(crate) fn scan_cached(root: &Path, cache: &mut FileCache<RawRollout>) -> Vec<Session> {
+    let mut files = Vec::new();
+    if root.is_dir() {
+        collect_jsonl(root, &mut files);
+    }
+    // A bad file is skipped, not fatal — see the Claude Code scan.
+    files.retain(|path| match cache.refresh(path) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("skipping {}: {e:#}", path.display());
+            false
+        }
+    });
+    cache.end_pass();
+
+    // Shared across every file, for the same reason Claude Code needs one:
+    // a spawned subagent replays its parent's `token_count` events into its
+    // own rollout with rewritten timestamps but identical payloads (24 of
+    // 712 requests in a real ~/.codex/sessions tree). Files are walked in
+    // path order, which is chronological given the YYYY/MM/DD layout and
+    // the timestamp in each filename, so the original always wins.
+    let mut seen = UsageKeys::default();
+    // The replayed prefix repeats the parent's tool calls with their ids.
+    let mut seen_calls = CallIds::default();
+    let mut sessions = Vec::new();
+    for path in &files {
+        if let Some(raw) = cache.get(path) {
+            sessions.extend(session_from(path, assemble(raw, &mut seen, &mut seen_calls)));
+        }
+    }
+    sessions
 }
 
 /// Depth-first walk collecting `*.jsonl`, sorted at every level.
@@ -94,10 +105,12 @@ pub(crate) fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
 /// (`session_meta.session_id`, shared by a thread and all of its subagents) so
 /// two unrelated sessions can't collide on equal numbers.
 type UsageKey = (String, u64, u64, u64, u64, u64);
-type UsageKeys = std::collections::HashSet<UsageKey>;
-type CallIds = std::collections::HashSet<String>;
+/// Borrowed from the cached files for the length of one scan.
+type UsageKeys<'a> = std::collections::HashSet<&'a UsageKey>;
+type CallIds<'a> = std::collections::HashSet<&'a str>;
 
 /// One API request, after de-duplication.
+#[derive(Clone)]
 struct Turn {
     /// 1-based line in the rollout file.
     line: u32,
@@ -140,41 +153,72 @@ fn u64_at(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
 }
 
-/// Parse one rollout `.jsonl` into de-duplicated requests.
-///
-/// Keys already present in `seen` are skipped, which is what stops a subagent's
-/// replayed prefix from being billed twice. Pass a fresh set to dedupe within
-/// this file only. `seen_calls` does the same for tool calls.
-fn read_transcript(path: &Path, seen: &mut UsageKeys, seen_calls: &mut CallIds) -> Result<Transcript> {
-    let content = crate::sources::read_lossy(path)?;
+/// One rollout file, read but not yet deduplicated against other files —
+/// what [`FileCache`] keeps between scans.
+#[derive(Default, Clone)]
+pub(crate) struct RawRollout {
+    // Running state while reading.
+    root_sid: String,
+    model: String,
+    effort: Option<String>,
 
-    let mut root_sid = String::new();
-    let mut project: Option<String> = None;
-    let mut started_at = None;
-    let mut model = String::new();
-    let mut effort: Option<String> = None;
-    let mut turns: Vec<Turn> = Vec::new();
-    let mut tools = Collector::default();
-    // Newer rollouts log every tool call as a typed `item_completed`, calls
-    // made from inside `exec` code included; the raw `function_call` records
-    // are only read when a file has none.
-    let mut has_items = false;
-    let mut raw_calls: Vec<(Option<String>, String, String)> = Vec::new();
-    let mut replayed = false;
+    project: Option<String>,
+    started_at: Option<DateTime<Utc>>,
+    records: Vec<Record>,
+    /// Skill listings, folded in once at read time: nothing in them is shared
+    /// with other files.
+    listings: Collector,
+    /// Newer rollouts log every tool call as a typed `item_completed`, calls
+    /// made from inside `exec` code included; the raw `function_call` records
+    /// are only read when a file has none.
+    has_items: bool,
+    raw_calls: Vec<RawCall>,
+}
 
-    for (line_no, line) in content.lines().enumerate() {
+/// The parts of a rollout whose effect depends on what earlier files claimed.
+#[derive(Clone)]
+enum Record {
+    Request { key: UsageKey, turn: Turn },
+    /// `task_complete`: the request before it answered the user.
+    TaskComplete,
+    Item { id: Option<String>, call: ItemCall },
+}
+
+/// A tool call from an `item_completed` item.
+#[derive(Clone)]
+enum ItemCall {
+    Mcp { server: String, tool: String, failed: bool },
+    /// `skill_text`: a payload that mentions a `SKILL.md`, read before the call.
+    Named { name: String, failed: bool, skill_text: Option<String> },
+}
+
+/// A raw `function_call`-style record.
+#[derive(Clone)]
+struct RawCall {
+    id: Option<String>,
+    name: String,
+    /// The payload, kept only when it mentions a `SKILL.md`.
+    skill_text: Option<String>,
+}
+
+fn skill_text(text: String) -> Option<String> {
+    text.contains("SKILL.md").then_some(text)
+}
+
+impl LineFold for RawRollout {
+    fn feed(&mut self, line_no: u32, line: &str) {
         let line = line.trim();
         if line.is_empty() {
-            continue;
+            return;
         }
         let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
+            return;
         };
         let timestamp = value.get("timestamp").and_then(|v| v.as_str()).unwrap_or_default();
 
-        if started_at.is_none() {
+        if self.started_at.is_none() {
             if let Ok(parsed) = DateTime::parse_from_rfc3339(timestamp) {
-                started_at = Some(parsed.with_timezone(&Utc));
+                self.started_at = Some(parsed.with_timezone(&Utc));
             }
         }
 
@@ -185,32 +229,32 @@ fn read_transcript(path: &Path, seen: &mut UsageKeys, seen_calls: &mut CallIds) 
             "session_meta" => {
                 // First one wins: a subagent's rollout opens with its parent's
                 // meta replayed, and every copy names the same root thread.
-                if root_sid.is_empty() {
-                    root_sid = payload
+                if self.root_sid.is_empty() {
+                    self.root_sid = payload
                         .get("session_id")
                         .or_else(|| payload.get("id"))
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string();
                 }
-                if project.is_none() {
-                    project = payload.get("cwd").and_then(|v| v.as_str()).map(str::to_string);
+                if self.project.is_none() {
+                    self.project = payload.get("cwd").and_then(|v| v.as_str()).map(str::to_string);
                 }
             }
             "turn_context" => {
                 if let Some(m) = payload.get("model").and_then(|v| v.as_str()) {
-                    model = m.to_string();
+                    self.model = m.to_string();
                 }
-                effort = payload.get("effort").and_then(|v| v.as_str()).map(str::to_string);
-                if project.is_none() {
-                    project = payload.get("cwd").and_then(|v| v.as_str()).map(str::to_string);
+                self.effort = payload.get("effort").and_then(|v| v.as_str()).map(str::to_string);
+                if self.project.is_none() {
+                    self.project = payload.get("cwd").and_then(|v| v.as_str()).map(str::to_string);
                 }
             }
             "response_item" => match payload.get("type").and_then(|v| v.as_str()).unwrap_or_default() {
                 "message" if payload.get("role").and_then(|v| v.as_str()) == Some("developer") => {
                     for part in payload.get("content").and_then(|c| c.as_array()).into_iter().flatten() {
                         if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                            tool_usage::codex_skill_listing(&mut tools, text);
+                            tool_usage::codex_skill_listing(&mut self.listings, text);
                         }
                     }
                 }
@@ -221,114 +265,156 @@ fn read_transcript(path: &Path, seen: &mut UsageKeys, seen_calls: &mut CallIds) 
                         "tool_search_call" => "tool_search",
                         _ => payload.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
                     };
-                    let id = payload.get("call_id").and_then(|v| v.as_str()).map(str::to_string);
-                    raw_calls.push((id, name.to_string(), payload.to_string()));
+                    self.raw_calls.push(RawCall {
+                        id: payload.get("call_id").and_then(|v| v.as_str()).map(str::to_string),
+                        name: name.to_string(),
+                        skill_text: skill_text(payload.to_string()),
+                    });
                 }
                 _ => {}
             },
             "event_msg" => match payload.get("type").and_then(|v| v.as_str()) {
                 Some("item_completed") => {
-                    has_items = true;
-                    if let Some(item) = payload.get("item") {
-                        record_item(item, seen_calls, &mut tools);
+                    self.has_items = true;
+                    if let Some(record) = payload.get("item").and_then(item_record) {
+                        self.records.push(record);
                     }
                 }
-                // Closes a turn: its last request is the one that answered the
-                // user, everything before it went back out to a tool.
-                Some("task_complete") => {
-                    if let Some(last) = turns.last_mut() {
-                        last.stop_reason = StopReason::EndTurn;
-                    }
-                }
+                Some("task_complete") => self.records.push(Record::TaskComplete),
                 Some("token_count") => {
                     let Some(info) = payload.get("info").filter(|v| !v.is_null()) else {
-                        continue; // emitted with no usage at session start
+                        return; // emitted with no usage at session start
                     };
-                    let (Some(total), Some(last)) =
-                        (info.get("total_token_usage"), info.get("last_token_usage"))
-                    else {
-                        continue;
+                    let (Some(total), Some(last)) = (info.get("total_token_usage"), info.get("last_token_usage")) else {
+                        return;
                     };
 
                     let key: UsageKey = (
-                        root_sid.clone(),
+                        self.root_sid.clone(),
                         u64_at(total, "input_tokens"),
                         u64_at(total, "output_tokens"),
                         u64_at(last, "input_tokens"),
                         u64_at(last, "output_tokens"),
                         u64_at(last, "cached_input_tokens"),
                     );
-                    if !seen.insert(key) {
-                        replayed |= turns.is_empty();
-                        continue;
-                    }
-
                     let prompt = u64_at(last, "input_tokens");
                     let cache_read = u64_at(last, "cached_input_tokens");
                     let cache_write = u64_at(last, "cache_write_input_tokens");
-                    turns.push(Turn {
-                        line: line_no as u32 + 1,
+                    let turn = Turn {
+                        line: line_no + 1,
                         timestamp: timestamp.to_string(),
-                        model: model.clone(),
-                        effort: effort.clone(),
+                        model: self.model.clone(),
+                        effort: self.effort.clone(),
                         input: prompt.saturating_sub(cache_read).saturating_sub(cache_write),
                         output: u64_at(last, "output_tokens"),
                         cache_write,
                         cache_read,
                         stop_reason: StopReason::ToolUse,
-                    });
+                    };
+                    self.records.push(Record::Request { key, turn });
                 }
                 _ => {}
             },
             _ => {}
         }
     }
+}
 
-    if !has_items {
-        for (id, name, text) in raw_calls {
-            if id.as_ref().is_some_and(|id| !seen_calls.insert(id.clone())) {
+/// Parse one rollout `.jsonl` on its own, deduplicated within the file.
+fn read_transcript(path: &Path) -> Result<Transcript> {
+    let raw: RawRollout = crate::sources::fold_file(path)?;
+    Ok(assemble(&raw, &mut UsageKeys::default(), &mut CallIds::default()))
+}
+
+/// Turn a read rollout into de-duplicated requests.
+///
+/// Keys already present in `seen` are skipped, which is what stops a subagent's
+/// replayed prefix from being billed twice. Pass a fresh set to dedupe within
+/// this file only. `seen_calls` does the same for tool calls.
+fn assemble<'a>(raw: &'a RawRollout, seen: &mut UsageKeys<'a>, seen_calls: &mut CallIds<'a>) -> Transcript {
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut tools = raw.listings.clone();
+    let mut replayed = false;
+
+    for record in &raw.records {
+        match record {
+            Record::Request { key, turn } => {
+                if !seen.insert(key) {
+                    replayed |= turns.is_empty();
+                    continue;
+                }
+                turns.push(turn.clone());
+            }
+            // Closes a turn: its last request is the one that answered the
+            // user, everything before it went back out to a tool.
+            Record::TaskComplete => {
+                if let Some(last) = turns.last_mut() {
+                    last.stop_reason = StopReason::EndTurn;
+                }
+            }
+            Record::Item { id, call } => {
+                if let Some(id) = id {
+                    if !seen_calls.insert(id) {
+                        continue;
+                    }
+                }
+                match call {
+                    ItemCall::Mcp { server, tool, failed } => {
+                        let i = tools.call(CapabilityKind::Mcp, server, Some(tool), None);
+                        if *failed {
+                            tools.error_at(i);
+                        }
+                    }
+                    ItemCall::Named { name, failed, skill_text } => {
+                        if let Some(text) = skill_text {
+                            tools.skill_read(text);
+                        }
+                        tools.call_named(name, None, *failed);
+                    }
+                }
+            }
+        }
+    }
+
+    if !raw.has_items {
+        for call in &raw.raw_calls {
+            if call.id.as_deref().is_some_and(|id| !seen_calls.insert(id)) {
                 continue;
             }
-            if !name.is_empty() {
-                tools.call_named(&name, None, false);
+            if !call.name.is_empty() {
+                tools.call_named(&call.name, None, false);
             }
-            tools.skill_read(&text);
+            if let Some(text) = &call.skill_text {
+                tools.skill_read(text);
+            }
         }
     }
 
     // A subagent's first request carries its parent's replayed history.
     let baseline = if replayed { None } else { turns.first().map(Turn::context_tokens) };
-    Ok(Transcript { project, started_at, turns, tools: tools.finish(baseline) })
+    Transcript { project: raw.project.clone(), started_at: raw.started_at, turns, tools: tools.finish(baseline) }
 }
 
 /// One `item_completed` tool item. Messages and reasoning are not calls.
-fn record_item(item: &Value, seen_calls: &mut CallIds, tools: &mut Collector) {
+fn item_record(item: &Value) -> Option<Record> {
     let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or_default();
     if kind.is_empty()
         || kind.ends_with("Message")
         || matches!(kind, "Reasoning" | "SubAgentActivity" | "ContextCompaction")
     {
-        return;
+        return None;
     }
-    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-        if !seen_calls.insert(id.to_string()) {
-            return;
-        }
-    }
+    let id = item.get("id").and_then(|v| v.as_str()).map(str::to_string);
     let failed = item.get("status").and_then(|v| v.as_str()) == Some("failed");
     let text = |key: &str| item.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+    let mut skill_text = None;
     let name = match kind {
         "McpToolCall" => {
-            let i = tools.call(CapabilityKind::Mcp, text("server"), Some(text("tool")), None);
-            if failed {
-                tools.error_at(i);
-            }
-            return;
+            let call = ItemCall::Mcp { server: text("server").to_string(), tool: text("tool").to_string(), failed };
+            return Some(Record::Item { id, call });
         }
         "CommandExecution" => {
-            if let Some(command) = item.get("command") {
-                tools.skill_read(&command.to_string());
-            }
+            skill_text = item.get("command").and_then(|c| self::skill_text(c.to_string()));
             "shell"
         }
         "FileChange" => "apply_patch",
@@ -345,7 +431,7 @@ fn record_item(item: &Value, seen_calls: &mut CallIds, tools: &mut Collector) {
         },
         other => other,
     };
-    tools.call_named(name, None, failed);
+    Some(Record::Item { id, call: ItemCall::Named { name: name.to_string(), failed, skill_text } })
 }
 
 /// The thread's own uuid, which is the tail of the rollout filename
@@ -359,10 +445,9 @@ fn session_id_from_path(path: &Path) -> String {
     }
 }
 
-fn parse_session_file(path: &Path, seen: &mut UsageKeys, seen_calls: &mut CallIds) -> Result<Option<Session>> {
-    let transcript = read_transcript(path, seen, seen_calls)?;
+fn session_from(path: &Path, transcript: Transcript) -> Option<Session> {
     if transcript.turns.is_empty() {
-        return Ok(None);
+        return None;
     }
 
     let mut session = Session {
@@ -401,7 +486,7 @@ fn parse_session_file(path: &Path, seen: &mut UsageKeys, seen_calls: &mut CallId
         session.cost_usd += t.cost_usd().unwrap_or(0.0);
     }
 
-    Ok(Some(session))
+    Some(session)
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +504,7 @@ pub fn get_session_detail(root: &Path, session_id: &str) -> Result<SessionDetail
         return Ok(empty_detail());
     };
 
-    let transcript = read_transcript(&path, &mut UsageKeys::default(), &mut CallIds::default())?;
+    let transcript = read_transcript(&path)?;
     let requests = transcript
         .turns
         .iter()
@@ -708,7 +793,7 @@ mod tests {
             ],
         );
 
-        let transcript = read_transcript(&path, &mut UsageKeys::default(), &mut CallIds::default()).unwrap();
+        let transcript = read_transcript(&path).unwrap();
         assert!(matches!(transcript.turns[0].stop_reason, StopReason::ToolUse));
         assert!(matches!(transcript.turns[1].stop_reason, StopReason::EndTurn));
         assert_eq!(transcript.turns[1].effort.as_deref(), Some("high"));

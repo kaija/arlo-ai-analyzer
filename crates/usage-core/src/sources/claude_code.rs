@@ -1,6 +1,7 @@
 use crate::model::{Compaction, Session, SessionDetail, SessionRequest, StopReason, ToolKind};
 use crate::pricing::estimate_request_cost;
 use crate::source::UsageSource;
+use crate::sources::file_cache::{FileCache, LineFold};
 use crate::tool_usage::{CapabilityKind, Collector, SessionTools};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -38,68 +39,101 @@ impl UsageSource for ClaudeCodeSource {
     }
 
     fn scan(&self) -> Result<Vec<Session>> {
-        let mut sessions = Vec::new();
-        if !self.root.is_dir() {
-            return Ok(sessions);
-        }
-        // Shared across every file: a resumed or forked session replays the
-        // parent's history into a new transcript, so the same API request can
-        // appear in more than one file (345 of 8462 requests in a real
-        // ~/.claude/projects tree). Without this the dashboard totals double
-        // count them. First file to claim a request keeps it, and files are
-        // walked in sorted order so that is stable between runs.
-        let mut seen: TurnKeys = TurnKeys::default();
-        // Tool calls replay along with the requests that made them; their
-        // `toolu_…` ids are unique, so they dedupe the same way.
-        let mut seen_calls = CallIds::default();
-
-        let mut project_dirs: Vec<PathBuf> = fs::read_dir(&self.root)?
-            .flatten()
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .map(|e| e.path())
-            .collect();
-        project_dirs.sort();
-
-        for project_dir in project_dirs {
-            let fallback_project = project_dir
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-
-            // One unreadable folder or transcript must not blank out the rest:
-            // `scan_all` drops a source whose scan errors, and the cache keeps
-            // its stale rows, so new sessions would silently never show up.
-            let Ok(entries) = fs::read_dir(&project_dir) else {
-                continue;
-            };
-            let mut files: Vec<PathBuf> = Vec::new();
-            let mut session_dirs: Vec<PathBuf> = Vec::new();
-            for path in entries.flatten().map(|e| e.path()) {
-                if is_jsonl(&path) {
-                    files.push(path);
-                } else if path.is_dir() {
-                    session_dirs.push(path);
-                }
-            }
-            files.sort();
-            // Subagents write their own transcripts under
-            // `<session id>/subagents/agent-<id>.jsonl`; none of their requests
-            // are in the parent's file. Read after the top-level files so a
-            // request that does appear in both stays with the parent.
-            let mut subagent_files = subagent_transcripts(&session_dirs);
-            subagent_files.sort();
-
-            let all = files.into_iter().map(|p| (p, false)).chain(subagent_files.into_iter().map(|p| (p, true)));
-            for (path, subagent) in all {
-                match parse_session_file(&path, &fallback_project, subagent, &mut seen, &mut seen_calls) {
-                    Ok(Some(session)) => sessions.push(session),
-                    Ok(None) => {}
-                    Err(e) => eprintln!("skipping {}: {e:#}", path.display()),
-                }
-            }
-        }
-        Ok(sessions)
+        scan_cached(&self.root, &mut FileCache::default())
     }
+}
+
+/// [`UsageSource::scan`], re-reading only the transcripts that changed since
+/// the last call with the same `cache`.
+pub(crate) fn scan_cached(root: &Path, cache: &mut FileCache<RawTranscript>) -> Result<Vec<Session>> {
+    if !root.is_dir() {
+        cache.end_pass();
+        return Ok(Vec::new());
+    }
+    // One unreadable transcript must not blank out the rest: `scan_all` drops
+    // a source whose scan errors, and the cache keeps its stale rows, so new
+    // sessions would silently never show up.
+    let files: Vec<TranscriptFile> = transcript_files(root)?
+        .into_iter()
+        .filter(|f| match cache.refresh(&f.path) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("skipping {}: {e:#}", f.path.display());
+                false
+            }
+        })
+        .collect();
+    cache.end_pass();
+
+    // Shared across every file: a resumed or forked session replays the
+    // parent's history into a new transcript, so the same API request can
+    // appear in more than one file (345 of 8462 requests in a real
+    // ~/.claude/projects tree). Without this the dashboard totals double
+    // count them. First file to claim a request keeps it, and files are
+    // walked in sorted order so that is stable between runs.
+    let mut seen = TurnKeys::default();
+    // Tool calls replay along with the requests that made them; their
+    // `toolu_…` ids are unique, so they dedupe the same way.
+    let mut seen_calls = CallIds::default();
+    let mut sessions = Vec::new();
+    for f in &files {
+        let Some(raw) = cache.get(&f.path) else {
+            continue;
+        };
+        let transcript = assemble(raw, &mut seen, &mut seen_calls);
+        sessions.extend(session_from(&f.path, &f.fallback_project, f.subagent, transcript));
+    }
+    Ok(sessions)
+}
+
+struct TranscriptFile {
+    path: PathBuf,
+    fallback_project: String,
+    subagent: bool,
+}
+
+/// Every transcript under `root`, in the order the scan claims requests.
+fn transcript_files(root: &Path) -> Result<Vec<TranscriptFile>> {
+    let mut project_dirs: Vec<PathBuf> = fs::read_dir(root)?
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.path())
+        .collect();
+    project_dirs.sort();
+
+    let mut out = Vec::new();
+    for project_dir in project_dirs {
+        let fallback_project = project_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let Ok(entries) = fs::read_dir(&project_dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut session_dirs: Vec<PathBuf> = Vec::new();
+        for path in entries.flatten().map(|e| e.path()) {
+            if is_jsonl(&path) {
+                files.push(path);
+            } else if path.is_dir() {
+                session_dirs.push(path);
+            }
+        }
+        files.sort();
+        // Subagents write their own transcripts under
+        // `<session id>/subagents/agent-<id>.jsonl`; none of their requests
+        // are in the parent's file. Read after the top-level files so a
+        // request that does appear in both stays with the parent.
+        let mut subagent_files = subagent_transcripts(&session_dirs);
+        subagent_files.sort();
+
+        let all = files.into_iter().map(|p| (p, false)).chain(subagent_files.into_iter().map(|p| (p, true)));
+        for (path, subagent) in all {
+            out.push(TranscriptFile { path, fallback_project: fallback_project.clone(), subagent });
+        }
+    }
+    Ok(out)
 }
 
 fn is_jsonl(path: &Path) -> bool {
@@ -122,10 +156,12 @@ fn subagent_transcripts(session_dirs: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Identity of one API request: `(message.id, requestId)`.
 type TurnKey = (String, String);
-type TurnKeys = std::collections::HashSet<TurnKey>;
-type CallIds = std::collections::HashSet<String>;
+/// Borrowed from the cached files for the length of one scan.
+type TurnKeys<'a> = std::collections::HashSet<&'a TurnKey>;
+type CallIds<'a> = std::collections::HashSet<&'a str>;
 
 /// One assistant turn, after de-duplication.
+#[derive(Clone)]
 struct Turn {
     /// 1-based line in the transcript file.
     line: u32,
@@ -172,7 +208,110 @@ struct Transcript {
     tools: SessionTools,
 }
 
-/// Parse one `.jsonl` transcript into de-duplicated assistant turns.
+/// One transcript file, read but not yet deduplicated against other files —
+/// what [`FileCache`] keeps between scans.
+#[derive(Default, Clone)]
+pub(crate) struct RawTranscript {
+    /// The last `cwd` seen.
+    project: Option<String>,
+    /// The first parseable `timestamp`.
+    started_at: Option<DateTime<Utc>>,
+    records: Vec<Record>,
+    /// Listings and slash commands. Unlike calls, nothing in them is shared
+    /// with other files, so they are folded in once, at read time.
+    listings: Collector,
+}
+
+/// The parts of a transcript whose effect depends on what earlier files claimed.
+#[derive(Clone)]
+enum Record {
+    Compaction { timestamp: String, trigger: String, pre_tokens: u64, post_tokens: u64 },
+    /// One copy of an assistant message (streaming writes several).
+    Assistant { key: TurnKey, turn: Turn, tool_uses: Vec<ToolUse> },
+    /// A `tool_result` with `is_error` for this call id.
+    ToolError(String),
+}
+
+/// A `tool_use` block. Recorded even with no name: its id still claims the call.
+#[derive(Clone)]
+struct ToolUse {
+    id: Option<String>,
+    call: Option<(CapabilityKind, String)>,
+}
+
+impl LineFold for RawTranscript {
+    fn feed(&mut self, line_no: u32, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+
+        if self.started_at.is_none() {
+            if let Some(ts) = value.get("timestamp").and_then(|v| v.as_str()) {
+                if let Ok(parsed) = DateTime::parse_from_rfc3339(ts) {
+                    self.started_at = Some(parsed.with_timezone(&Utc));
+                }
+            }
+        }
+
+        if let Some(cwd) = value.get("cwd").and_then(|v| v.as_str()) {
+            self.project = Some(cwd.to_string());
+        }
+
+        // Compaction is logged explicitly; no need to infer it from a drop in
+        // the context curve.
+        if value.get("subtype").and_then(|v| v.as_str()) == Some("compact_boundary") {
+            if let Some(meta) = value.get("compactMetadata") {
+                self.records.push(Record::Compaction {
+                    timestamp: value.get("timestamp").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    trigger: meta.get("trigger").and_then(|v| v.as_str()).unwrap_or("auto").to_string(),
+                    pre_tokens: meta.get("preTokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                    post_tokens: meta.get("postTokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                });
+            }
+            return;
+        }
+
+        match value.get("type").and_then(|v| v.as_str()) {
+            Some("assistant") => {}
+            Some("attachment") => {
+                if let Some(attachment) = value.get("attachment") {
+                    self.listings.claude_attachment(attachment);
+                }
+                return;
+            }
+            Some("user") => {
+                read_user_tools(&value, &mut self.listings, &mut self.records);
+                return;
+            }
+            _ => return,
+        }
+        let Some(message) = value.get("message") else {
+            return;
+        };
+
+        let key: TurnKey = (
+            message.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            value.get("requestId").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        );
+        self.records.push(Record::Assistant {
+            key,
+            turn: parse_turn(&value, message, line_no + 1),
+            tool_uses: tool_uses(message),
+        });
+    }
+}
+
+/// Parse one `.jsonl` transcript on its own, deduplicated within the file.
+fn read_transcript(path: &Path) -> Result<Transcript> {
+    let raw: RawTranscript = crate::sources::fold_file(path)?;
+    Ok(assemble(&raw, &mut TurnKeys::default(), &mut CallIds::default()))
+}
+
+/// Turn a read transcript into de-duplicated assistant turns.
 ///
 /// Claude Code writes each assistant message several times while streaming —
 /// roughly 46% of the assistant lines in a real transcript are repeats of an
@@ -182,105 +321,70 @@ struct Transcript {
 ///
 /// Keys already present in `seen` are skipped entirely, which is what stops a
 /// resumed session from being billed twice. Pass a fresh set to dedupe within
-/// this file only. `seen_calls` does the same for tool calls.
-fn read_transcript(path: &Path, seen: &mut TurnKeys, seen_calls: &mut CallIds) -> Result<Transcript> {
-    let content = crate::sources::read_lossy(path)?;
-
-    let mut project = None;
-    let mut started_at = None;
+/// this file only. `seen_calls` does the same for tool calls. `seen` only
+/// gains this file's keys at the end, so within one file a key is either
+/// skipped in every copy or kept in every copy.
+fn assemble<'a>(raw: &'a RawTranscript, seen: &mut TurnKeys<'a>, seen_calls: &mut CallIds<'a>) -> Transcript {
     // Order-preserving last-wins: `slots` keeps first-appearance order, `at`
     // points a repeated key back at its slot so the newer copy overwrites.
-    let mut slots: Vec<Option<Turn>> = Vec::new();
-    let mut at: std::collections::HashMap<TurnKey, usize> = std::collections::HashMap::new();
+    let mut slots: Vec<&Turn> = Vec::new();
+    let mut at: std::collections::HashMap<&TurnKey, usize> = std::collections::HashMap::new();
     let mut compactions: Vec<Compaction> = Vec::new();
-    let mut tools = Collector::default();
+    let mut tools = raw.listings.clone();
     // The file opens with requests another transcript already claimed: a
     // resumed session, whose first new request carries the replayed history.
     let mut replayed = false;
 
-    for (line_no, line) in content.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-
-        if started_at.is_none() {
-            if let Some(ts) = value.get("timestamp").and_then(|v| v.as_str()) {
-                if let Ok(parsed) = DateTime::parse_from_rfc3339(ts) {
-                    started_at = Some(parsed.with_timezone(&Utc));
+    for record in &raw.records {
+        match record {
+            // The boundary sits after the last request read so far, which is
+            // the index the chart splits its curve on. One before any request
+            // in this file (a resumed transcript can start with one) has
+            // nothing to split and is dropped.
+            Record::Compaction { timestamp, trigger, pre_tokens, post_tokens } => {
+                if let Some(before_index) = slots.len().checked_sub(1) {
+                    compactions.push(Compaction {
+                        before_index: before_index as u32,
+                        timestamp: timestamp.clone(),
+                        trigger: trigger.clone(),
+                        pre_tokens: *pre_tokens,
+                        post_tokens: *post_tokens,
+                    });
                 }
             }
-        }
-
-        if let Some(cwd) = value.get("cwd").and_then(|v| v.as_str()) {
-            project = Some(cwd.to_string());
-        }
-
-        // Compaction is logged explicitly; no need to infer it from a drop in
-        // the context curve.
-        if value.get("subtype").and_then(|v| v.as_str()) == Some("compact_boundary") {
-            if let Some(c) = parse_compaction(&value, slots.len()) {
-                compactions.push(c);
-            }
-            continue;
-        }
-
-        match value.get("type").and_then(|v| v.as_str()) {
-            Some("assistant") => {}
-            Some("attachment") => {
-                if let Some(attachment) = value.get("attachment") {
-                    tools.claude_attachment(attachment);
+            Record::ToolError(id) => tools.error(id),
+            Record::Assistant { key, turn, tool_uses } => {
+                // A record with no id at all can't be deduplicated; keep it.
+                let keyed = !key.0.is_empty() || !key.1.is_empty();
+                if keyed && seen.contains(key) {
+                    replayed |= slots.is_empty();
+                    continue;
                 }
-                continue;
-            }
-            Some("user") => {
-                read_user_tools(&value, &mut tools);
-                continue;
-            }
-            _ => continue,
-        }
-        let Some(message) = value.get("message") else {
-            continue;
-        };
-
-        let key: TurnKey = (
-            message.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-            value.get("requestId").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        );
-        // A record with no id at all can't be deduplicated; keep it.
-        let keyed = !key.0.is_empty() || !key.1.is_empty();
-        if keyed && seen.contains(&key) {
-            replayed |= slots.is_empty();
-            continue;
-        }
-        record_tool_uses(message, seen_calls, &mut tools);
-
-        let turn = parse_turn(&value, message, line_no as u32 + 1);
-        match at.get(&key) {
-            Some(&i) if keyed => slots[i] = Some(turn),
-            _ => {
-                if keyed {
-                    at.insert(key, slots.len());
+                record_tool_uses(tool_uses, seen_calls, &mut tools);
+                match at.get(key) {
+                    Some(&i) if keyed => slots[i] = turn,
+                    _ => {
+                        if keyed {
+                            at.insert(key, slots.len());
+                        }
+                        slots.push(turn);
+                    }
                 }
-                slots.push(Some(turn));
             }
         }
     }
 
     seen.extend(at.into_keys());
 
-    let turns: Vec<Turn> = slots.into_iter().flatten().collect();
+    let turns: Vec<Turn> = slots.into_iter().cloned().collect();
     let baseline = if replayed { None } else { baseline_tokens(&turns) };
-    Ok(Transcript {
-        project,
-        started_at,
+    Transcript {
+        project: raw.project.clone(),
+        started_at: raw.started_at,
         turns,
         compactions,
         tools: tools.finish(baseline),
-    })
+    }
 }
 
 /// Prompt size of the first request made with the session's main model —
@@ -295,61 +399,78 @@ fn baseline_tokens(turns: &[Turn]) -> Option<u64> {
     turns.iter().find(|t| t.model == main).map(Turn::context_tokens)
 }
 
-/// `tool_use` blocks of an assistant message. Streaming writes a message
-/// several times, so each call is counted once by its id.
-fn record_tool_uses(message: &Value, seen_calls: &mut CallIds, tools: &mut Collector) {
+/// `tool_use` blocks of an assistant message.
+fn tool_uses(message: &Value) -> Vec<ToolUse> {
     let Some(blocks) = message.get("content").and_then(|c| c.as_array()) else {
-        return;
+        return Vec::new();
     };
+    let mut out = Vec::new();
     for block in blocks {
         if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
             continue;
         }
-        let id = block.get("id").and_then(|v| v.as_str());
-        if let Some(id) = id {
-            if !seen_calls.insert(id.to_string()) {
-                continue;
-            }
-        }
         let input = |key: &str| block.get("input").and_then(|i| i.get(key)).and_then(|v| v.as_str());
-        match block.get("name").and_then(|v| v.as_str()).unwrap_or_default() {
-            "" => {}
+        let call = match block.get("name").and_then(|v| v.as_str()).unwrap_or_default() {
+            "" => None,
             // The Skill and Agent tools are plumbing; what matters is which
             // skill or subagent they ran.
             "Skill" if input("skill").is_some() => {
                 let skill = input("skill").unwrap_or_default().trim_start_matches('/');
-                tools.call(CapabilityKind::Skill, skill, None, id);
+                Some((CapabilityKind::Skill, skill.to_string()))
             }
             "Agent" | "Task" => {
                 let agent = input("subagent_type").unwrap_or("general-purpose");
-                tools.call(CapabilityKind::Subagent, agent, None, id);
+                Some((CapabilityKind::Subagent, agent.to_string()))
             }
-            name => tools.call_named(name, id, false),
+            // Built-in or MCP, told apart by `call_named`.
+            name => Some((CapabilityKind::Builtin, name.to_string())),
+        };
+        out.push(ToolUse { id: block.get("id").and_then(|v| v.as_str()).map(str::to_string), call });
+    }
+    out
+}
+
+/// Count an assistant message's tool calls. Streaming writes a message
+/// several times, so each call is counted once by its id.
+fn record_tool_uses<'a>(tool_uses: &'a [ToolUse], seen_calls: &mut CallIds<'a>, tools: &mut Collector) {
+    for u in tool_uses {
+        let id = u.id.as_deref();
+        if let Some(id) = id {
+            if !seen_calls.insert(id) {
+                continue;
+            }
+        }
+        match &u.call {
+            None => {}
+            Some((CapabilityKind::Builtin, name)) => tools.call_named(name, id, false),
+            Some((kind, name)) => {
+                tools.call(*kind, name, None, id);
+            }
         }
     }
 }
 
 /// Error results for earlier calls, and skills run as slash commands.
-fn read_user_tools(value: &Value, tools: &mut Collector) {
+fn read_user_tools(value: &Value, listings: &mut Collector, records: &mut Vec<Record>) {
     let Some(content) = value.get("message").and_then(|m| m.get("content")) else {
         return;
     };
-    fn slash(text: &str, tools: &mut Collector) {
+    fn slash(text: &str, listings: &mut Collector) {
         for part in text.split("<command-name>/").skip(1) {
             if let Some(name) = part.split("</command-name>").next() {
-                tools.slash_command(name.trim());
+                listings.slash_command(name.trim());
             }
         }
     }
     match content {
-        Value::String(text) => slash(text, tools),
+        Value::String(text) => slash(text, listings),
         Value::Array(blocks) => {
             for block in blocks {
                 match block.get("type").and_then(|v| v.as_str()) {
-                    Some("text") => slash(block.get("text").and_then(|v| v.as_str()).unwrap_or_default(), tools),
+                    Some("text") => slash(block.get("text").and_then(|v| v.as_str()).unwrap_or_default(), listings),
                     Some("tool_result") if block.get("is_error").and_then(|v| v.as_bool()) == Some(true) => {
                         if let Some(id) = block.get("tool_use_id").and_then(|v| v.as_str()) {
-                            tools.error(id);
+                            records.push(Record::ToolError(id.to_string()));
                         }
                     }
                     _ => {}
@@ -358,32 +479,6 @@ fn read_user_tools(value: &Value, tools: &mut Collector) {
         }
         _ => {}
     }
-}
-
-/// Build a `Compaction` from a `compact_boundary` record.
-///
-/// `turns_so_far` is how many requests have been read; the boundary sits after
-/// the last of them, which is the index the chart splits its curve on. A
-/// boundary before any request in this file (a resumed transcript can start
-/// with one) has nothing to split and is dropped.
-fn parse_compaction(value: &Value, turns_so_far: usize) -> Option<Compaction> {
-    let meta = value.get("compactMetadata")?;
-    let before_index = turns_so_far.checked_sub(1)?;
-    Some(Compaction {
-        before_index: before_index as u32,
-        timestamp: value
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        trigger: meta
-            .get("trigger")
-            .and_then(|v| v.as_str())
-            .unwrap_or("auto")
-            .to_string(),
-        pre_tokens: meta.get("preTokens").and_then(|v| v.as_u64()).unwrap_or(0),
-        post_tokens: meta.get("postTokens").and_then(|v| v.as_u64()).unwrap_or(0),
-    })
 }
 
 fn parse_turn(value: &Value, message: &Value, line: u32) -> Turn {
@@ -457,7 +552,7 @@ pub fn get_session_detail(root: &Path, session_id: &str) -> Result<SessionDetail
     let Some(path) = find_session_file(root, session_id) else {
         return Ok(empty());
     };
-    let transcript = read_transcript(&path, &mut TurnKeys::default(), &mut CallIds::default())?;
+    let transcript = read_transcript(&path)?;
 
     let requests = transcript
         .turns
@@ -520,16 +615,9 @@ fn find_session_file(root: &Path, session_id: &str) -> Option<PathBuf> {
 /// often on another model — but its first prompt is the subagent's, not the
 /// fixed cost every session pays, and what it had loaded says nothing about
 /// what the user has installed now; both are left out of the Tools page.
-fn parse_session_file(
-    path: &Path,
-    fallback_project: &str,
-    subagent: bool,
-    seen: &mut TurnKeys,
-    seen_calls: &mut CallIds,
-) -> Result<Option<Session>> {
-    let mut transcript = read_transcript(path, seen, seen_calls)?;
+fn session_from(path: &Path, fallback_project: &str, subagent: bool, mut transcript: Transcript) -> Option<Session> {
     if transcript.turns.is_empty() {
-        return Ok(None);
+        return None;
     }
     if subagent {
         transcript.tools.baseline_tokens = None;
@@ -583,7 +671,7 @@ fn parse_session_file(
         session.cost_usd += t.cost_usd().unwrap_or(0.0);
     }
 
-    Ok(Some(session))
+    Some(session)
 }
 
 #[cfg(test)]
@@ -800,7 +888,7 @@ mod tests {
             ],
         );
 
-        let t = read_transcript(&path, &mut TurnKeys::default(), &mut CallIds::default()).unwrap();
+        let t = read_transcript(&path).unwrap();
         assert_eq!(t.turns[0].effort.as_deref(), Some("xhigh"));
         assert!(t.turns[1].effort.is_none());
         assert!(matches!(t.turns[0].stop_reason, StopReason::StopSequence));
@@ -849,7 +937,7 @@ mod tests {
             ],
         );
 
-        let t = read_transcript(&path, &mut TurnKeys::default(), &mut CallIds::default()).unwrap();
+        let t = read_transcript(&path).unwrap();
         assert_eq!(t.turns.len(), 3, "the boundary record is not a request");
         assert_eq!(t.compactions.len(), 1);
         let c = &t.compactions[0];
@@ -880,7 +968,7 @@ mod tests {
                 assistant("m1", "r1", 10),
             ],
         );
-        let t = read_transcript(&path, &mut TurnKeys::default(), &mut CallIds::default()).unwrap();
+        let t = read_transcript(&path).unwrap();
         assert!(t.compactions.is_empty());
         assert_eq!(t.turns.len(), 1);
     }
@@ -902,7 +990,7 @@ mod tests {
             ],
         );
 
-        let t = read_transcript(&path, &mut TurnKeys::default(), &mut CallIds::default()).unwrap();
+        let t = read_transcript(&path).unwrap();
         assert_eq!(t.turns[0].line, 2);
         assert_eq!(t.turns[1].line, 4);
     }
@@ -918,7 +1006,7 @@ mod tests {
             "88888888-8888-8888-8888-888888888888",
             &[assistant("m1", "r1", 5), assistant("m1", "r1", 120)],
         );
-        let t = read_transcript(&path, &mut TurnKeys::default(), &mut CallIds::default()).unwrap();
+        let t = read_transcript(&path).unwrap();
         assert_eq!(t.turns.len(), 1);
         assert_eq!(t.turns[0].line, 2);
         assert_eq!(t.turns[0].output, 120);

@@ -57,7 +57,16 @@ with vitest globals. A type error in a test only shows up in the second pass.
 `clear_source_access`, `set_sample_data`, and the plan ones `get_plan_status`, `refresh_plan_status`,
 `set_plan_online_enabled`. On setup it resolves the log roots, scans, upserts, and
 starts a `notify` watcher on them that rescans and emits `usage-updated`; the watcher is held in
-`AppState` and replaced whenever the roots change.
+`AppState` and replaced whenever the roots change. The watcher ignores non-`.jsonl` events and
+debounces (2 s quiet, at most 10 s), so a streaming session costs one rescan per burst.
+
+**Incremental scans (`sources/file_cache.rs`).** Every scan goes through `scan_all_cached` with the
+`ScanCache` in `AppState` (`reset_database` empties it). Each source parses a file in two steps:
+`LineFold::feed` (the JSON decoding, which depends only on that file) is cached per path and resumed
+from the last `\n` when a file only grew; `assemble` (cross-file dedupe against `seen` /
+`seen_calls`) re-runs over every cached file on each scan. Anything whose result depends on another
+file must live in `assemble`, never in `feed`. Tool listings and slash commands are folded at read time
+because they share nothing across files. A warm rescan of ~2 GB of transcripts takes ~160 ms against ~8 s cold.
 
 ### Plans and quotas (`usage_core::plan`, `src-tauri/src/plans.rs`)
 

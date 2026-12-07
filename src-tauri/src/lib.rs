@@ -16,11 +16,15 @@ use notify::RecommendedWatcher;
 use plans::{PlanReport, PlanService};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
-use usage_core::{Db, Roots, Session, SessionDetail, ToolKind};
+use usage_core::{Db, Roots, ScanCache, Session, SessionDetail, ToolKind};
 
 struct AppState {
     data_dir: PathBuf,
     db: Mutex<Db>,
+    /// What earlier scans read from each transcript, so a rescan re-reads
+    /// only the files that changed. Locked for the length of a scan, never
+    /// together with `db` or `sources`.
+    scan_cache: Mutex<ScanCache>,
     sources: Mutex<Sources>,
     catalog: Arc<CatalogService>,
     plans: Arc<PlanService>,
@@ -60,19 +64,27 @@ fn resolve_roots(data_dir: &Path, config: &AccessConfig, granted: &Granted) -> R
     granted.roots()
 }
 
+/// Scan `roots`, re-reading only the transcripts that changed since the last scan.
+fn scan(state: &AppState, roots: &Roots) -> Result<Vec<Session>, String> {
+    let mut cache = state.scan_cache.lock().map_err(|e| e.to_string())?;
+    usage_core::scan_all_cached(roots, &mut cache).map_err(|e| e.to_string())
+}
+
 fn start_watcher(app: &AppHandle, roots: &Roots) -> Option<RecommendedWatcher> {
     let handle = app.clone();
     let watch_roots = roots.clone();
     usage_core::watcher::watch_paths(&roots.paths(), move || {
-        let Ok(sessions) = usage_core::scan_all(&watch_roots) else {
+        // Not managed yet: setup's own scan, still running, covers this change.
+        let Some(state) = handle.try_state::<AppState>() else {
             return;
         };
-        if let Some(state) = handle.try_state::<AppState>() {
-            if let Ok(db) = state.db.lock() {
-                let _ = db.upsert_sessions(&sessions);
-            }
-            state.plans.logs_changed();
+        let Ok(sessions) = scan(&state, &watch_roots) else {
+            return;
+        };
+        if let Ok(db) = state.db.lock() {
+            let _ = db.upsert_sessions(&sessions);
         }
+        state.plans.logs_changed();
         let _ = handle.emit("usage-updated", ());
     })
     .ok()
@@ -89,7 +101,7 @@ fn apply_config(app: &AppHandle, config: AccessConfig, granted: Granted) -> Resu
     config.save(&state.data_dir)?;
 
     let roots = resolve_roots(&state.data_dir, &config, &granted);
-    let sessions = usage_core::scan_all(&roots).map_err(|e| e.to_string())?;
+    let sessions = scan(&state, &roots)?;
     {
         let mut db = state.db.lock().map_err(|e| e.to_string())?;
         *db = Db::open(&db_path(&state.data_dir, config.sample)).map_err(|e| e.to_string())?;
@@ -238,7 +250,9 @@ fn get_session_detail(state: tauri::State<AppState>, session_id: String) -> Resu
 /// schema bump.
 #[tauri::command]
 fn reset_database(state: tauri::State<AppState>, app: AppHandle) -> Result<usize, String> {
-    let sessions = usage_core::scan_all(&current_roots(&state)?).map_err(|e| e.to_string())?;
+    // Start over all the way: read every transcript again, not just the changed ones.
+    *state.scan_cache.lock().map_err(|e| e.to_string())? = ScanCache::default();
+    let sessions = scan(&state, &current_roots(&state)?)?;
     {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         db.clear_sessions().map_err(|e| e.to_string())?;
@@ -260,7 +274,7 @@ async fn rescan(app: AppHandle) -> Result<usize, String> {
     let count = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
         let state = handle.state::<AppState>();
         let roots = current_roots(&state)?;
-        let sessions = usage_core::scan_all(&roots).map_err(|e| e.to_string())?;
+        let sessions = scan(&state, &roots)?;
         state.db.lock().map_err(|e| e.to_string())?.upsert_sessions(&sessions).map_err(|e| e.to_string())?;
 
         let watcher = start_watcher(&handle, &roots);
@@ -415,7 +429,8 @@ pub fn run() {
             let roots = resolve_roots(&data_dir, &config, &granted);
 
             let db = Db::open(&db_path(&data_dir, config.sample)).map_err(|e| e.to_string())?;
-            let initial = usage_core::scan_all(&roots).unwrap_or_default();
+            let mut scan_cache = ScanCache::default();
+            let initial = usage_core::scan_all_cached(&roots, &mut scan_cache).unwrap_or_default();
             if config.sample {
                 db.clear_sessions().map_err(|e| e.to_string())?;
             }
@@ -429,6 +444,7 @@ pub fn run() {
                 catalog,
                 plans,
                 db: Mutex::new(db),
+                scan_cache: Mutex::new(scan_cache),
                 sources: Mutex::new(Sources { config, granted, roots, _watcher: watcher }),
             });
             tray::init(app.handle())?;

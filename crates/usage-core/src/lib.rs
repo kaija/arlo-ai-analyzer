@@ -14,6 +14,7 @@ pub use model::{Compaction, Session, SessionDetail, SessionRequest, ToolKind};
 pub use source::UsageSource;
 
 use anyhow::Result;
+use sources::file_cache::FileCache;
 use std::path::PathBuf;
 
 /// Where each implemented source reads its logs from.
@@ -75,12 +76,42 @@ pub fn get_session_detail(roots: &Roots, session_id: &str) -> Result<SessionDeta
 /// skipped rather than failing the whole scan, so one bad root can't blank
 /// out the data the others found.
 pub fn scan_all(roots: &Roots) -> Result<Vec<Session>> {
+    scan_all_cached(roots, &mut ScanCache::default())
+}
+
+/// What a scan read from each transcript, kept so the next scan re-reads only
+/// the files that changed (see `sources::file_cache`). Hold one per set of
+/// roots for as long as they are scanned; a file it no longer sees is dropped.
+#[derive(Default)]
+pub struct ScanCache {
+    claude_code: FileCache<sources::claude_code::RawTranscript>,
+    codex_cli: FileCache<sources::codex_cli::RawRollout>,
+}
+
+/// [`scan_all`] with a cache kept between calls. Gives the same sessions as
+/// `scan_all` does on the same files.
+pub fn scan_all_cached(roots: &Roots, cache: &mut ScanCache) -> Result<Vec<Session>> {
     let mut sessions = Vec::new();
-    for source in all_sources(roots) {
+    match &roots.claude_code {
+        Some(root) => match sources::claude_code::scan_cached(root, &mut cache.claude_code) {
+            Ok(found) => sessions.extend(found),
+            Err(e) => eprintln!("scan of {} failed: {e:#}", ToolKind::ClaudeCode.as_str()),
+        },
+        None => cache.claude_code.end_pass(),
+    }
+    // Stubs, scanned for the same order `all_sources` gives.
+    for source in [
+        Box::new(sources::cursor::CursorSource::new()) as Box<dyn UsageSource>,
+        Box::new(sources::gemini_cli::GeminiCliSource::new()),
+    ] {
         match source.scan() {
             Ok(found) => sessions.extend(found),
             Err(e) => eprintln!("scan of {} failed: {e:#}", source.tool().as_str()),
         }
+    }
+    match &roots.codex_cli {
+        Some(root) => sessions.extend(sources::codex_cli::scan_cached(root, &mut cache.codex_cli)),
+        None => cache.codex_cli.end_pass(),
     }
     Ok(sessions)
 }

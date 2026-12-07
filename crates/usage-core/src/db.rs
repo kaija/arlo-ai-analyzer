@@ -53,8 +53,11 @@ impl Db {
     }
 
     pub fn upsert_sessions(&self, sessions: &[Session]) -> Result<()> {
+        // One transaction: on its own each statement is a commit with an
+        // fsync, which made a rescan of ~500 sessions cost ~500 syncs.
+        let tx = self.conn.unchecked_transaction()?;
         for s in sessions {
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO sessions
                     (tool, session_id, project, started_at, model, input_tokens, output_tokens, cache_creation_tokens, cache_write_5m, cache_write_1h, cache_read_tokens, peak_context_tokens, peak_context_model, compaction_count, message_count, cost_usd, tools_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
@@ -95,6 +98,7 @@ impl Db {
                 ],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
